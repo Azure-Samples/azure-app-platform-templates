@@ -1256,13 +1256,15 @@ class AcaSandboxGroupDocumentTool:
         sandbox_id = match.group(1)
         self.last_sandbox_id = sandbox_id
         print(f"[sandbox] Created microVM {sandbox_id}; executing document-validation tool...", flush=True)
+        remote_payload_path = f"/tmp/document-payload-{secrets.token_hex(16)}.json"
         runner_code = (
             "import base64,json,pathlib,subprocess,sys,tempfile,zlib;"
+            "p=pathlib.Path(sys.argv[1]);payload=json.loads(p.read_text(encoding='utf-8'));p.unlink();"
             "d=pathlib.Path(tempfile.mkdtemp());"
             "[ (d/k).parent.mkdir(parents=True,exist_ok=True) or (d/k).write_text(v,encoding='utf-8') "
-            "for k,v in json.loads(zlib.decompress(base64.b64decode(sys.argv[1]))).items() ];"
+            "for k,v in json.loads(zlib.decompress(base64.b64decode(payload['bundle']))).items() ];"
             "r=subprocess.run([sys.executable,str(d/'src/tools/document-validation/main.py')],"
-            "input=zlib.decompress(base64.b64decode(sys.argv[2])),capture_output=True);"
+            "input=zlib.decompress(base64.b64decode(payload['request'])),capture_output=True);"
             "sys.stdout.buffer.write(r.stdout);sys.stderr.buffer.write(r.stderr);raise SystemExit(r.returncode)"
         )
         exec_cmd = [
@@ -1273,7 +1275,7 @@ class AcaSandboxGroupDocumentTool:
             sandbox_id,
             *self._scope_args(),
             "-c",
-            f'python3 -c "{runner_code}" {bundle_b64} {request_b64}',
+            f'python3 -c "{runner_code}" {remote_payload_path}',
         ]
         try:
             with tempfile.TemporaryDirectory(prefix="document-egress-") as directory:
@@ -1297,6 +1299,22 @@ class AcaSandboxGroupDocumentTool:
                     f"rules={len(policy['rules'])}",
                     file=sys.stderr, flush=True,
                 )
+                payload_path = Path(directory) / "payload.json"
+                payload_path.write_text(
+                    json.dumps({"bundle": bundle_b64, "request": request_b64}), encoding="utf-8",
+                )
+                try:
+                    staged = subprocess.run(
+                        [self.aca_bin, "sandbox", "fs", "write", "--id", sandbox_id,
+                         *self._scope_args(), "--path", remote_payload_path, "--file", str(payload_path)],
+                        capture_output=True, text=True, timeout=self.timeout, check=False,
+                    )
+                except subprocess.TimeoutExpired as failure:
+                    raise UpstreamError("Timed out staging ACA Sandbox document payload") from failure
+                except OSError as failure:
+                    raise UpstreamError("Could not launch ACA Sandbox file staging") from failure
+                if staged.returncode != 0:
+                    raise UpstreamError("ACA Sandbox document payload was not staged; execution stopped")
             try:
                 exec_res = subprocess.run(
                     exec_cmd,

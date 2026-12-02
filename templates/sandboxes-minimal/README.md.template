@@ -348,6 +348,13 @@ tool execution moves into a disposable microVM. No host credentials are
 inherited or passed with `--env`, and the remote runner does not scrub the
 microVM environment to manufacture a zero count.
 
+The harness uploads the tool bundle and document with `aca sandbox fs write
+--id <sandbox-id> --path <remote-path> --file <local-file>`. The exec command
+contains only the runner and the staged file path, not document bytes, so
+larger documents do not hit Windows' command-line length limit. The runner
+removes the staged payload after reading it; local temporary files and the
+ephemeral sandbox are cleaned up even if execution fails.
+
 `config/egress-policy.yaml` matches `aca sandbox egress init` /
 `aca sandbox egress schema` from `aca 1.0.0-preview.5`. It uses
 `defaultAction: Deny`, `trafficInspection: Full`, and ordered `rules`;

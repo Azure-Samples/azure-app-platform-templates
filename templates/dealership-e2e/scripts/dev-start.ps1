@@ -234,6 +234,36 @@ function Wait-PortListening {
     return $false
 }
 
+function Wait-WebHttpReady {
+    $deadline = (Get-Date).AddSeconds(45)
+    while ((Get-Date) -lt $deadline) {
+        $entry = $processes | Where-Object name -EQ 'web' | Select-Object -First 1
+        if (-not $entry -or -not (Test-TrackedProcess -Entry $entry)) {
+            Write-Warning '[web] process exited before HTTP readiness'
+            return $false
+        }
+        $remaining = [Math]::Max(1, [Math]::Ceiling(($deadline - (Get-Date)).TotalSeconds))
+        $requestTimeout = [Math]::Min(5, $remaining)
+        try {
+            $response = Invoke-WebRequest -Uri "http://127.0.0.1:$WebPort/" `
+                -UseBasicParsing -TimeoutSec $requestTimeout -MaximumRedirection 0 -ErrorAction Stop
+            if ([int]$response.StatusCode -lt 500) {
+                Write-Host "[web] HTTP READY on port $WebPort" -ForegroundColor Green
+                return $true
+            }
+        } catch {
+            $status = $_.Exception.Response.StatusCode
+            if ($status -and [int]$status -ge 100 -and [int]$status -lt 500) {
+                Write-Host "[web] HTTP READY on port $WebPort" -ForegroundColor Green
+                return $true
+            }
+        }
+        Start-Sleep -Milliseconds 150
+    }
+    Write-Warning '[web] FAILED HTTP readiness within 45s'
+    return $false
+}
+
 function Start-Tracked {
     param(
         [string]$Name,
@@ -578,6 +608,15 @@ if (-not $SkipWeb) {
         Save-ProcessState
         & (Join-Path $DealerScriptRoot 'dev-stop.ps1')
         throw "The web app failed to start; see the log tails above."
+    }
+    if (-not (Wait-WebHttpReady)) {
+        foreach ($logPath in @((Join-Path $LogDir 'web.out.log'), (Join-Path $LogDir 'web.err.log'))) {
+            if (Test-Path $logPath) {
+                Get-Content $logPath -Tail 40 | Write-Host
+            }
+        }
+        & (Join-Path $DealerScriptRoot 'dev-stop.ps1')
+        throw "The web app failed HTTP readiness."
     }
 }
 

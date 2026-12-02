@@ -13,6 +13,11 @@ deployment.
 
 ## Full Local Stack (Azurite + 4 Hosted Skills + Agent + Web)
 
+The agent installs only Agent Framework Core, OpenAI, and Foundry Hosting,
+not the umbrella package's optional integrations. The Python projects allow
+prereleases only when necessary or explicitly required, keeping transitive
+dependencies such as `grpcio` on stable releases when available.
+
 1. Provision or connect an Azure AI Gateway so `src/agent/.env` contains `AZURE_AI_GATEWAY_ENDPOINT`, `AZURE_AI_GATEWAY_API_KEY`, and `AZURE_AI_GATEWAY_MODEL` (see [`src/README.md`](src/README.md) and [`TESTING.md`](TESTING.md)).
 2. Start the full stack:
    - macOS / Linux:
@@ -36,6 +41,11 @@ deployment.
      ```powershell
      .\scripts\dev-stop.ps1
      ```
+
+Startup waits up to 45 seconds for an HTTP response below 500 from the web
+app's `/` route after its port opens. This compiles the initial Next.js page
+before startup completes; an exited web process or readiness timeout stops
+the partial stack and reports the web logs.
 
 ## Directory Layout
 
