@@ -88,6 +88,10 @@ def test_gateway_agent_service_streams_non_empty_updates() -> None:
                 yield ChatResponseUpdate(contents=[Content.from_text("Hello")])
                 yield ChatResponseUpdate(contents=[Content.from_text("")])
                 yield ChatResponseUpdate(contents=[Content.from_text(" from gateway")])
+                yield ChatResponseUpdate(
+                    contents=[Content.from_text("Hello from gateway")],
+                    raw_representation=SimpleNamespace(type="response.output_text.done"),
+                )
 
             return ResponseStream(generator())
 
@@ -138,6 +142,7 @@ def test_gateway_agent_service_streams_non_empty_updates() -> None:
 
 def test_gateway_agent_service_initializes_default_openai_client_with_api_key() -> None:
     from agent_framework import MCPStreamableHTTPTool
+    from agent_framework.openai import OpenAIChatClient
 
     config = load_config(
         {
@@ -152,6 +157,7 @@ def test_gateway_agent_service_initializes_default_openai_client_with_api_key() 
     async def build_and_close() -> None:
         service = GatewayAgentService(config)
         try:
+            assert isinstance(service._chat_client, OpenAIChatClient)
             assert service._chat_client.default_headers == {"api-key": "secret-key"}
             assert isinstance(service.mcp_tool, MCPStreamableHTTPTool)
             assert service.mcp_tool.url == "http://127.0.0.1:7081/runtime/webhooks/mcp"

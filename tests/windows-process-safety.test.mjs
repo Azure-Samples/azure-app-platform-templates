@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import { createServer } from "node:http";
 import { cp, link, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -9,6 +10,55 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 const templates = fileURLToPath(new URL("../templates", import.meta.url));
+
+for (const shell of ["bash", "pwsh"]) {
+  for (const scenario of ["warming", "client-error", "exited"]) {
+    test(`dealership ${shell} HTTP readiness handles ${scenario}`, {
+      skip: spawnSync(shell, shell === "pwsh" ? ["-NoProfile", "-Command", "exit 0"] : ["-c", "exit 0"]).status !== 0,
+      timeout: 15_000,
+    }, async t => {
+      let requests = 0;
+      const server = createServer((_request, response) => {
+        requests++;
+        response.writeHead(scenario === "client-error" ? 404 : requests === 1 ? 503 : 200);
+        response.end("fixture");
+      });
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      t.after(() => new Promise(resolve => server.close(resolve)));
+      const port = server.address().port;
+      const source = await readFile(path.join(templates, "dealership-e2e", "scripts",
+        shell === "bash" ? "dev-start.sh" : "dev-start.ps1"), "utf8");
+      const alive = scenario !== "exited";
+      const script = shell === "bash"
+        ? [
+          source.slice(source.indexOf("wait_web_http() {"), source.indexOf("\nstart_tracked() {")),
+          `WEB_PORT=${port}`,
+          `tracked_process_alive() { ${alive ? "return 0" : "return 1"}; }`,
+          "tail_logs() { :; }",
+          "wait_web_http",
+        ].join("\n")
+        : [
+          source.slice(source.indexOf("function Wait-WebHttpReady {"), source.indexOf("\nfunction Start-Tracked {")),
+          `$WebPort=${port}`,
+          "$processes = @([pscustomobject]@{name='web';pid=1})",
+          `function Test-TrackedProcess { return $${alive ? "true" : "false"} }`,
+          "if (Wait-WebHttpReady) { exit 0 } else { exit 1 }",
+        ].join("\n");
+      const child = spawn(shell, shell === "bash" ? ["-c", script] : ["-NoProfile", "-Command", script],
+        { stdio: ["ignore", "pipe", "pipe"] });
+      const exited = once(child, "exit");
+      t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
+      let output = "";
+      child.stdout.on("data", data => { output += data; });
+      child.stderr.on("data", data => { output += data; });
+      const [code] = await exited;
+      assert.equal(code, alive ? 0 : 1, output);
+      assert.equal(requests, scenario === "warming" ? 2 : scenario === "client-error" ? 1 : 0);
+      assert.match(output, alive ? /HTTP READY/ : /process exited/);
+    });
+  }
+}
 
 for (const name of ["sandbox-gateway-minimal", "sandboxes-minimal"]) {
   test(`${name} clears inherited uv flags before sync and restores no-sync for runtime`, {

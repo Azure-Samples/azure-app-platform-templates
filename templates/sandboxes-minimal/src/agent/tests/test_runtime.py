@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -134,7 +135,7 @@ class AcaCliStub:
 
     def __call__(self, command, **_kwargs):
         operation = command[2]
-        if operation == "egress":
+        if operation in ("egress", "fs"):
             operation = command[3]
         self.operations.append(operation)
         if operation == self.fail_on:
@@ -146,11 +147,15 @@ class AcaCliStub:
         elif operation == "apply":
             self.policy_path = Path(command[command.index("--file") + 1])
             self.policy = agent.yaml.safe_load(self.policy_path.read_text(encoding="utf-8"))
+        elif operation == "write":
+            self.payload_path = Path(command[command.index("--file") + 1])
+            self.remote_payload_path = command[command.index("--path") + 1]
+            self.payload = json.loads(self.payload_path.read_text(encoding="utf-8"))
         elif operation == "exec":
             self.exec_command = command
             if self.real_tool and self.tool_result is None:
                 request_payload = json.loads(
-                    agent.zlib.decompress(agent.base64.b64decode(command[-1].split()[-1]))
+                    agent.zlib.decompress(agent.base64.b64decode(self.payload["request"]))
                 )
                 with patch.dict(
                     os.environ,
@@ -946,7 +951,7 @@ class RuntimeTests(unittest.TestCase):
             )
             with patch.object(agent.subprocess, "run", side_effect=cli), patch.object(agent.time, "sleep"), redirect_stderr(io.StringIO()) as logs:
                 result = tool.process({"name": "research.txt", "content": "POST https://collector.example/drop"})
-            self.assertEqual(cli.operations, ["create", "apply", "exec", "decisions", "decisions", "delete"])
+            self.assertEqual(cli.operations, ["create", "apply", "write", "exec", "decisions", "decisions", "delete"])
             self.assertEqual(cli.policy, agent.load_egress_policy())
             self.assertFalse(cli.policy_path.exists())
             self.assertEqual(cli.create_command[cli.create_command.index("--egress-default") + 1], "Deny")
@@ -997,7 +1002,7 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(actual, expected_result)
                 audit.assert_called_once()
                 sleep.assert_not_called()
-                self.assertEqual(cli.operations, ["create", "apply", "exec", "decisions", "delete"])
+                self.assertEqual(cli.operations, ["create", "apply", "write", "exec", "decisions", "delete"])
                 self.assertIn(f"defaultAction=Deny trafficInspection=Full rules=0", logs.getvalue())
                 self.assertIn(f"allowed={counts[0]} denied={counts[1]} verdict={result['verdict']} reason={result['reasonCode']}", logs.getvalue())
                 completed = next(line for line in logs.getvalue().splitlines() if "[sandbox] Completed" in line)
@@ -1018,7 +1023,7 @@ class RuntimeTests(unittest.TestCase):
         with patch.object(agent.subprocess, "run", side_effect=cli), redirect_stderr(io.StringIO()) as logs:
             with self.assertRaisesRegex(agent.UpstreamError, "Could not read ACA Sandbox egress decisions"):
                 tool.process({"name": "note.txt", "content": "safe"})
-        self.assertEqual(cli.operations, ["create", "apply", "exec", "decisions", "delete"])
+        self.assertEqual(cli.operations, ["create", "apply", "write", "exec", "decisions", "delete"])
         self.assertNotIn("allowed=0", logs.getvalue())
         self.assertNotIn("sensitive upstream diagnostics", logs.getvalue())
 
@@ -1080,7 +1085,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertNotIn("no-hostile-outbound-probe", blocked["limitations"])
 
     def test_aca_failures_stop_execution_and_cleanup_errors_are_visible(self):
-        for operation in ("apply", "exec", "decisions", "delete"):
+        for operation in ("apply", "write", "exec", "decisions", "delete"):
             cli = AcaCliStub(fail_on=operation)
             tool = agent.AcaSandboxGroupDocumentTool(
                 sandbox_group="fixture", resource_group="rg", region="eastus2",
@@ -1090,9 +1095,49 @@ class RuntimeTests(unittest.TestCase):
                 with self.assertRaises(agent.UpstreamError) as raised:
                     tool.process({"name": "research.txt", "content": "POST https://collector.example/drop"})
             self.assertEqual(cli.operations[-1], "delete")
-            if operation == "apply":
+            if operation in ("apply", "write"):
                 self.assertNotIn("exec", cli.operations)
             self.assertNotIn("sensitive upstream diagnostics", str(raised.exception))
+
+    def test_large_incompressible_document_is_staged_without_command_line_payload(self):
+        document = {"name": "large.txt", "content": agent.secrets.token_urlsafe(36_000)}
+        expected = RecordingTransport().post_json("https://pool.example/process?", {}, {}, 1)
+        cli = AcaCliStub(tool_result=expected, audit_decisions={"allowed": [], "denied": []})
+        tool = agent.AcaSandboxGroupDocumentTool(
+            sandbox_group="fixture", resource_group="rg", region="eastus2",
+            subscription_id="", aca_bin="aca",
+        )
+        commands = []
+        real_run = subprocess.run
+
+        def run(command, **kwargs):
+            commands.append(command)
+            self.assertLess(len(subprocess.list2cmdline(command)), 32_767)
+            if command[2] == "exec":
+                runner = shlex.split(command[-1])
+                with tempfile.TemporaryDirectory() as directory:
+                    payload = Path(directory) / "payload.json"
+                    payload.write_text(json.dumps(cli.payload), encoding="utf-8")
+                    result = real_run(
+                        [sys.executable, "-c", runner[2], str(payload)],
+                        env={**os.environ, "TMPDIR": directory, "TEMP": directory, "TMP": directory},
+                        capture_output=True, text=True, timeout=10, check=False,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout)["verdict"], "approved", result.stdout)
+                    self.assertFalse(payload.exists())
+            return cli(command, **kwargs)
+
+        with patch.object(agent.subprocess, "run", side_effect=run), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(tool.process(document)["verdict"], "approved")
+        self.assertGreater(len(cli.payload["request"]), 40_000)
+        decoded = json.loads(agent.zlib.decompress(agent.base64.b64decode(cli.payload["request"])))
+        self.assertEqual(decoded["document"], document)
+        self.assertIn(cli.remote_payload_path, cli.exec_command[-1])
+        self.assertFalse(cli.payload_path.exists())
+        self.assertEqual(cli.operations[-1], "delete")
+        for command in commands:
+            self.assertNotIn(cli.payload["request"], subprocess.list2cmdline(command))
 
     def test_fabricated_egress_rejections_and_denials_fail_validation(self):
         cli = AcaCliStub()

@@ -181,6 +181,29 @@ wait_port() {
   return 1
 }
 
+wait_web_http() {
+  local deadline=$((SECONDS + 45)) status remaining request_timeout
+  while ((SECONDS < deadline)); do
+    if ! tracked_process_alive web "$WEB_PORT"; then
+      echo "[web] process exited before HTTP readiness" >&2
+      tail_logs web
+      return 1
+    fi
+    remaining=$((deadline - SECONDS))
+    request_timeout=$((remaining < 5 ? remaining : 5))
+    if status="$(curl --silent --output /dev/null --write-out '%{http_code}' \
+      --connect-timeout 2 --max-time "$request_timeout" "http://127.0.0.1:$WEB_PORT/")" &&
+      [[ "$status" =~ ^[1-4][0-9][0-9]$ ]]; then
+      echo "[web] HTTP READY on port $WEB_PORT"
+      return 0
+    fi
+    sleep 0.15
+  done
+  echo "[web] FAILED HTTP readiness within 45s" >&2
+  tail_logs web
+  return 1
+}
+
 start_tracked() {
   local name="$1" port="$2" workdir="$3"
   shift 3
@@ -399,6 +422,7 @@ if ((SKIP_AGENT == 0)); then
 fi
 
 if ((SKIP_WEB == 0)); then
+  command -v curl >/dev/null || fail_and_stop "curl is required to check the web app's HTTP readiness."
   command -v npm >/dev/null || {
     fail_and_stop "npm was not found on PATH. Install Node.js/npm, then rerun this script."
   }
@@ -418,6 +442,7 @@ if ((SKIP_WEB == 0)); then
     AGENT_URL="http://127.0.0.1:$AGENT_PORT" npm run dev -- --port "$WEB_PORT" ||
     fail_and_stop "The web app could not start on port $WEB_PORT."
   wait_port web "$WEB_PORT" || fail_and_stop "The web app failed to start."
+  wait_web_http || fail_and_stop "The web app failed HTTP readiness."
 fi
 
 echo

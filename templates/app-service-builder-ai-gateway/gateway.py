@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import suppress
 import json
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from agent_framework import Agent, MCPStreamableHTTPTool, Message, SupportsChatGetResponse
-from agent_framework.openai import OpenAIChatCompletionClient
+from agent_framework.openai import OpenAIChatClient
+from anyio import CancelScope
 from azure.core.credentials import TokenCredential
 from azure.identity import DefaultAzureCredential, ManagedIdentityCredential
 import httpx
@@ -94,7 +96,7 @@ class GatewayAgentService:
 
         if chat_client is None and config.gateway_configured:
             if config.api_key:
-                chat_client = OpenAIChatCompletionClient(
+                chat_client = OpenAIChatClient(
                     model=config.model,
                     base_url=config.model_url,
                     api_key=OPENAI_NO_BEARER_AUTH,
@@ -103,14 +105,14 @@ class GatewayAgentService:
                 _strip_placeholder_bearer_auth(chat_client)
             elif config.client_id:
                 credential = credential_factory(client_id=config.client_id)
-                chat_client = OpenAIChatCompletionClient(
+                chat_client = OpenAIChatClient(
                     model=config.model,
                     base_url=config.model_url,
                     credential=credential,
                 )
             else:
                 credential = DefaultAzureCredential()
-                chat_client = OpenAIChatCompletionClient(
+                chat_client = OpenAIChatClient(
                     model=config.model,
                     base_url=config.model_url,
                     credential=credential,
@@ -218,15 +220,43 @@ class GatewayAgentService:
     async def stream_text(self, messages: Sequence[dict[str, str]]) -> AsyncIterator[str]:
         await self.ensure_ready()
         assert self._agent is not None
+        agent = self._agent
         agent_messages = [Message(item["role"], [item["content"]]) for item in messages]
-        stream = self._agent.run(agent_messages, stream=True)
-        iterator = stream.__aiter__()
-        async with asyncio.timeout(self._request_timeout):
+        queue: asyncio.Queue[
+            tuple[Literal["text"], str]
+            | tuple[Literal["done"], None]
+            | tuple[Literal["error"], Exception]
+        ] = asyncio.Queue()
+
+        async def produce() -> None:
+            try:
+                async with asyncio.timeout(self._request_timeout):
+                    # The route primes the stream before SSE runs in a different task.
+                    # Keep the agent's ContextVar lifetime entirely in this producer.
+                    async for update in agent.run(agent_messages, stream=True):
+                        raw = getattr(update, "raw_representation", None)
+                        raw = getattr(raw, "raw_representation", raw)
+                        if getattr(raw, "type", None) == "response.output_text.done":
+                            continue
+                        text = getattr(update, "text", "") or ""
+                        if text:
+                            queue.put_nowait(("text", text))
+                await queue.put(("done", None))
+            except Exception as exc:
+                await queue.put(("error", exc))
+
+        producer = asyncio.create_task(produce())
+        try:
             while True:
-                try:
-                    update = await iterator.__anext__()
-                except StopAsyncIteration:
+                item = await queue.get()
+                if item[0] == "done":
                     break
-                text = getattr(update, "text", "") or ""
-                if text:
-                    yield text
+                if item[0] == "error":
+                    raise item[1]
+                yield item[1]
+        finally:
+            producer.cancel()
+            # Starlette's disconnect scope must not interrupt producer cleanup.
+            with CancelScope(shield=True):
+                with suppress(asyncio.CancelledError):
+                    await producer

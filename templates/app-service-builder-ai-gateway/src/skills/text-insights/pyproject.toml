@@ -9,7 +9,7 @@ dependencies = [
 
 [tool.uv]
 package = false
-prerelease = "allow"
+prerelease = "if-necessary-or-explicit"
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

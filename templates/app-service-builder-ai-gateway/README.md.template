@@ -19,7 +19,7 @@ Browser UI (/) ──► FastAPI + Agent Framework (/api/chat/stream) ──► 
 - `builder.yaml` declares the App Service Builder web service (`port: 8080`, `healthCheckPath: /health`).
 - `src/skills/text-insights` runs a deterministic Azure Functions MCP Hosted Skill (`analyze_text` over `/runtime/webhooks/mcp`) with zero inner LLM calls.
 - `app.py` serves the chat UI (`/`), fast deterministic MCP tool execution (`POST /api/tools/analyze_text`), and SSE streaming (`POST /api/chat/stream`), returning `503` if either AI Gateway or the MCP Hosted Skill is unavailable.
-- `config.py` and `gateway.py` wire `OpenAIChatCompletionClient` and a persistent `MCPStreamableHTTPTool` (`text-insights`) into Microsoft Agent Framework.
+- `config.py` and `gateway.py` wire `OpenAIChatClient` (Responses API at `/openai/v1/responses`) and a persistent `MCPStreamableHTTPTool` (`text-insights`) into Microsoft Agent Framework. Agent streaming stays in one task while the route forwards text deltas over SSE, without repeating the final Responses text.
 
 ## Local Setup & Run
 
