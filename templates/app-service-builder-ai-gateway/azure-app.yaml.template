@@ -10,7 +10,7 @@ capabilities:
       - skills
   gateway:
     kind: gateway
-    path: infra-ai-gateway/README.md
+    path: infra-ai-gateway
     links: []
   skills:
     kind: mcp-skill

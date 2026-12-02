@@ -9,8 +9,10 @@ import re
 from pathlib import Path
 from typing import Any
 
+from anyio import CancelScope
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from config import SampleConfig, load_config
 from gateway import (
@@ -300,6 +302,9 @@ def create_app(
         if callable(ensure_ready):
             try:
                 await ensure_ready()
+            except asyncio.CancelledError:
+                semaphore.release()
+                raise
             except GatewayNotConfiguredError as exc:
                 semaphore.release()
                 return JSONResponse(
@@ -321,6 +326,12 @@ def create_app(
         try:
             first_delta = await stream_iter.__anext__()
             has_first_delta = True
+        except asyncio.CancelledError:
+            try:
+                await stream_iter.aclose()
+            finally:
+                semaphore.release()
+            raise
         except StopAsyncIteration:
             has_first_delta = False
         except GatewayNotConfiguredError as exc:
@@ -363,10 +374,20 @@ def create_app(
                         "message": err_msg,
                     },
                 )
-            finally:
-                semaphore.release()
 
-        return StreamingResponse(
+        class ChatStreamingResponse(StreamingResponse):
+            async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+                try:
+                    await super().__call__(scope, receive, send)
+                finally:
+                    # Disconnect can occur during send, while event_stream is suspended at yield.
+                    with CancelScope(shield=True):
+                        try:
+                            await stream_iter.aclose()
+                        finally:
+                            semaphore.release()
+
+        return ChatStreamingResponse(
             event_stream(),
             media_type="text/event-stream",
             headers={
