@@ -279,6 +279,7 @@ def test_hosted_skill_authenticates_mcp_handshake_and_invocation(monkeypatch) ->
         try:
             assert (await service.analyze_text("test"))["characters"] == 4
             assert service.mcp_skill_status == "connected"
+            assert service.mcp_skill_last_successful_call_at is not None
             token[0] = "refreshed-token"
             assert (await service.analyze_text("test"))["characters"] == 4
         finally:

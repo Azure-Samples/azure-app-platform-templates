@@ -121,6 +121,7 @@ def test_index_and_health_include_security_headers() -> None:
             "mcpSkillAuth": "local",
             "mcpSkillStatus": "unverified",
             "mcpSkillMessage": "",
+            "mcpSkillLastSuccessfulCallAt": None,
         }
     assert service.closed is True
 
@@ -432,6 +433,23 @@ def test_hosted_skill_missing_auth_is_reported_without_secrets() -> None:
         assert response.status_code == 503
         assert "not configured or authenticated" in response.json()["message"]
         assert "secret" not in health.text + response.text
+
+
+def test_health_records_successful_direct_skill_call() -> None:
+    from agent_framework import Content
+    from gateway import GatewayAgentService
+
+    class Skill:
+        is_connected = True
+
+        async def call_tool(self, name, **kwargs):
+            return [Content.from_text('{"characters": 5, "words": 1}')]
+
+    config = make_config()
+    with TestClient(create_app(config, agent_service=GatewayAgentService(config, mcp_tool=Skill()))) as client:
+        assert client.get("/health").json()["mcpSkillLastSuccessfulCallAt"] is None
+        assert client.post("/api/tools/analyze_text", json={"text": "hello"}).status_code == 200
+        assert client.get("/health").json()["mcpSkillLastSuccessfulCallAt"] is not None
 
 
 def test_hosted_skill_unauthorized_is_reported_without_upstream_details(monkeypatch, caplog) -> None:

@@ -101,6 +101,7 @@ def create_app(
                 "mcpSkillAuth": "managed_identity" if resolved_config.mcp_skill_auth == "managed_identity" else ("local" if not resolved_config.mcp_skill_hosted and not resolved_config.mcp_skill_auth else "invalid"),
                 "mcpSkillStatus": skill_status,
                 "mcpSkillMessage": skill_message,
+                "mcpSkillLastSuccessfulCallAt": getattr(service, "mcp_skill_last_successful_call_at", None),
             },
             headers={"Cache-Control": "no-store"},
         )

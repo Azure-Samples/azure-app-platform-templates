@@ -1,6 +1,22 @@
 name: text-insights
 metadata:
   template: azure-app-platform-mcp-skill@0.1.0
+  hostedSkillAuthContract: managed-identity-v1
+hooks:
+  preprovision:
+    posix:
+      shell: sh
+      run: python3 scripts/hosted_auth.py pre
+    windows:
+      shell: pwsh
+      run: python scripts/hosted_auth.py pre
+  postprovision:
+    posix:
+      shell: sh
+      run: python3 scripts/hosted_auth.py post
+    windows:
+      shell: pwsh
+      run: python scripts/hosted_auth.py post
 services:
   text-insights:
     project: .

@@ -1,0 +1,10 @@
+{
+  "version": "managed-identity-v1",
+  "files": {
+    "azure.yaml": "423bf32486cd084708d95591026d1db9f60e64b4a6f90a0c4865bf0928d35f81",
+    "infra/main.bicep": "9608c06059115d94cfafbbd8cef74abe1ba39c50a142b0b9bb180578b2c25ced",
+    "infra/resources.bicep": "2837c7c32c552dbd33425adc05b59778dee1e0bad40650192c497f549c11d92d",
+    "infra/main.parameters.json": "6ce0575c5f0aaf8bfc954ade1e492880d02e9c7435371853cdd8dc9356ea7895",
+    "scripts/hosted_auth.py": "6011ff3af5ac634d5d041fccae2a37382b3fb49a5baac2b807d70826607e696b"
+  }
+}

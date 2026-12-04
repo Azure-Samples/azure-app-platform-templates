@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import suppress
+from datetime import datetime, timezone
 import json
 from typing import Any, Literal, Protocol
 
@@ -98,6 +99,7 @@ class GatewayAgentService:
         self._request_timeout = request_timeout
         self._mcp_lock = asyncio.Lock()
         self._mcp_error = ""
+        self._mcp_last_successful_call_at: str | None = None
         self._mcp_credential = None
 
         if chat_client is None and config.gateway_configured:
@@ -198,6 +200,10 @@ class GatewayAgentService:
     def mcp_skill_message(self) -> str:
         return self._config.mcp_skill_config_error or self._mcp_error
 
+    @property
+    def mcp_skill_last_successful_call_at(self) -> str | None:
+        return self._mcp_last_successful_call_at
+
     async def ensure_ready(self) -> None:
         if self._config.mcp_skill_config_error:
             await self._ensure_mcp_connected()
@@ -237,6 +243,7 @@ class GatewayAgentService:
         if "error" in parsed and "characters" not in parsed:
             raise McpToolInputError("The MCP skill rejected the input.")
         self._mcp_error = ""
+        self._mcp_last_successful_call_at = datetime.now(timezone.utc).isoformat()
         return parsed
 
     async def aclose(self) -> None:
