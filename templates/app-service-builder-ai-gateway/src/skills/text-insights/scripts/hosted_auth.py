@@ -100,8 +100,12 @@ def graph(method: str, url: str, body: dict | None = None, *, upsert: bool = Fal
     return az_json(*args)
 
 
-def preprovision() -> None:
+def invalidate_receipt() -> None:
     command("azd", "env", "set", "MCP_SKILL_AUTH_VERIFIED", "false")
+
+
+def preprovision() -> None:
+    invalidate_receipt()
     group = os.environ.get("AZURE_RESOURCE_GROUP", "").strip()
     app = os.environ.get("AZURE_FUNCTION_APP_NAME", "").strip()
     if group and app:
@@ -192,8 +196,8 @@ def verify_anonymous_denied(endpoint: str, expected_host: str) -> None:
     raise SetupError("The MCP endpoint did not return HTTP 401 with an Entra bearer challenge.")
 
 
-def postprovision() -> None:
-    command("azd", "env", "set", "MCP_SKILL_AUTH_VERIFIED", "false")
+def verify_after_up() -> None:
+    invalidate_receipt()
     group, app = required("AZURE_RESOURCE_GROUP"), required("AZURE_FUNCTION_APP_NAME")
     set_level(group, app, "System")
     digest = manifest_digest()
@@ -218,7 +222,7 @@ def postprovision() -> None:
         command("azd", "env", "set", "MCP_SKILL_AUTH_VERIFIED", "true")
     except Exception:
         try:
-            command("azd", "env", "set", "MCP_SKILL_AUTH_VERIFIED", "false")
+            invalidate_receipt()
         finally:
             try:
                 set_level(group, app, "System")
@@ -230,9 +234,14 @@ def postprovision() -> None:
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) != 2 or sys.argv[1] not in ("pre", "post"):
-            raise SetupError("Usage: hosted_auth.py pre|post")
-        preprovision() if sys.argv[1] == "pre" else postprovision()
+        if len(sys.argv) != 2 or sys.argv[1] not in ("invalidate", "pre", "post"):
+            raise SetupError("Usage: hosted_auth.py invalidate|pre|post")
+        if sys.argv[1] == "invalidate":
+            invalidate_receipt()
+        elif sys.argv[1] == "pre":
+            preprovision()
+        else:
+            verify_after_up()
     except (SetupError, KeyError, ValueError) as exc:
         print(f"Hosted skill setup failed: {exc}", file=sys.stderr)
         sys.exit(1)

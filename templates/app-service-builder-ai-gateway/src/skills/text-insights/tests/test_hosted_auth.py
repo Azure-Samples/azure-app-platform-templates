@@ -40,6 +40,30 @@ def policy():
 
 
 class HostedAuthTests(unittest.TestCase):
+    def test_receipt_hooks_cover_up_provision_and_deploy(self):
+        config = (path.parents[1] / "azure.yaml").read_text()
+        for hook in ("preup", "preprovision", "predeploy", "postup"):
+            self.assertIn(f"  {hook}:\n", config)
+        self.assertNotIn("  postprovision:\n", config)
+
+    def test_invalidation_and_preprovision_failures_leave_false(self):
+        receipt = {"value": "true"}
+
+        def fake_command(*args):
+            if args[:4] == ("azd", "env", "set", "MCP_SKILL_AUTH_VERIFIED"):
+                receipt["value"] = args[4]
+            return ""
+
+        with patch.object(auth, "command", side_effect=fake_command):
+            auth.invalidate_receipt()
+            self.assertEqual(receipt["value"], "false")
+            receipt["value"] = "true"
+            with patch.object(auth, "manifest_digest", side_effect=auth.SetupError("invalid")):
+                with patch.dict(os.environ, {"AZURE_RESOURCE_GROUP": "", "AZURE_FUNCTION_APP_NAME": ""}):
+                    with self.assertRaises(auth.SetupError):
+                        auth.preprovision()
+            self.assertEqual(receipt["value"], "false")
+
     def test_committed_manifest_matches_capability_files(self):
         digest = auth.manifest_digest()
         self.assertEqual(len(digest), 64)
@@ -123,7 +147,7 @@ class HostedAuthTests(unittest.TestCase):
             with self.assertRaises(auth.SetupError):
                 auth.validate_auth(settings, CLIENT, PRINCIPAL, APP, TENANT)
 
-    def test_postprovision_gates_and_restores_key_on_failure(self):
+    def test_postup_gates_and_restores_key_on_failure(self):
         env = {
             "AZURE_RESOURCE_GROUP": "group", "AZURE_FUNCTION_APP_NAME": "function",
             "MCP_BUILDER_CLIENT_ID": CLIENT, "MCP_BUILDER_PRINCIPAL_ID": PRINCIPAL,
@@ -148,9 +172,9 @@ class HostedAuthTests(unittest.TestCase):
                  patch.object(auth, "verify_anonymous_denied", side_effect=verify_error):
                 if verify_error or settings != policy():
                     with self.assertRaises(auth.SetupError):
-                        auth.postprovision()
+                        auth.verify_after_up()
                 else:
-                    auth.postprovision()
+                    auth.verify_after_up()
             return levels, receipts
         levels, receipts = exercise(policy())
         self.assertEqual(levels, ["System", "Anonymous"])
@@ -164,6 +188,31 @@ class HostedAuthTests(unittest.TestCase):
             levels, receipts = exercise(settings, failure)
             self.assertEqual(levels, expected)
             self.assertEqual(receipts[-1], ("azd", "env", "set", "MCP_SKILL_AUTH_VERIFIED", "false"))
+
+    def test_rollback_failure_does_not_restore_verified_receipt(self):
+        env = {
+            "AZURE_RESOURCE_GROUP": "group", "AZURE_FUNCTION_APP_NAME": "function",
+            "MCP_BUILDER_CLIENT_ID": CLIENT, "MCP_BUILDER_PRINCIPAL_ID": PRINCIPAL,
+            "MCP_SKILL_APP_CLIENT_ID": APP, "AZURE_SUBSCRIPTION_ID": SUB,
+            "MCP_ENDPOINT_URL": ENDPOINT,
+        }
+        receipt = {"value": "true"}
+        def fake_command(*args):
+            if args[:4] == ("azd", "env", "set", "MCP_SKILL_AUTH_VERIFIED"):
+                receipt["value"] = args[4]
+        def fake_az(*args):
+            if args[:2] == ("account", "show"):
+                return {"tenantId": TENANT}
+            if args[:2] == ("functionapp", "show"):
+                return {"id": "/sites/function", "defaultHostName": "skill.azurewebsites.net"}
+            return policy()
+        with patch.dict(os.environ, env), patch.object(auth, "command", side_effect=fake_command), \
+             patch.object(auth, "manifest_digest", return_value="abc"), \
+             patch.object(auth, "az_json", side_effect=fake_az), \
+             patch.object(auth, "set_level", side_effect=[None, auth.SetupError("apply failed"), auth.SetupError("rollback failed")]):
+            with self.assertRaisesRegex(auth.SetupError, "restoring the system-key requirement also failed"):
+                auth.verify_after_up()
+        self.assertEqual(receipt["value"], "false")
 
     def test_probe_requires_entra_challenge_not_only_401(self):
         def response(headers):

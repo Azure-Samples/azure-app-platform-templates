@@ -3,6 +3,13 @@ metadata:
   template: azure-app-platform-mcp-skill@0.1.0
   hostedSkillAuthContract: managed-identity-v1
 hooks:
+  preup:
+    posix:
+      shell: sh
+      run: python3 scripts/hosted_auth.py invalidate
+    windows:
+      shell: pwsh
+      run: python scripts/hosted_auth.py invalidate
   preprovision:
     posix:
       shell: sh
@@ -10,7 +17,14 @@ hooks:
     windows:
       shell: pwsh
       run: python scripts/hosted_auth.py pre
-  postprovision:
+  predeploy:
+    posix:
+      shell: sh
+      run: python3 scripts/hosted_auth.py invalidate
+    windows:
+      shell: pwsh
+      run: python scripts/hosted_auth.py invalidate
+  postup:
     posix:
       shell: sh
       run: python3 scripts/hosted_auth.py post
