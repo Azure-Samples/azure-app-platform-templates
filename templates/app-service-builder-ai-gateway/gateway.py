@@ -27,6 +27,10 @@ AGENT_INSTRUCTIONS = (
 REQUEST_TIMEOUT_SECONDS = 30.0
 CONNECT_TIMEOUT_SECONDS = 5.0
 OPENAI_NO_BEARER_AUTH = "workload-identity-auth"
+HOSTED_SKILL_ERROR = (
+    "Hosted skill not configured or authenticated. Verify MCP_SKILL_URL, MCP_SKILL_AUTH, "
+    "MCP_SKILL_AUDIENCE, the Builder identity, and Functions Entra authorization."
+)
 
 
 class GatewayNotConfiguredError(RuntimeError):
@@ -79,7 +83,7 @@ class GatewayAgentService:
         *,
         chat_client: SupportsChatGetResponse | None = None,
         mcp_tool: Any | None = None,
-        credential_factory: Callable[[str], TokenCredential] = ManagedIdentityCredential,
+        credential_factory: Callable[..., TokenCredential] = ManagedIdentityCredential,
         http_client: httpx.AsyncClient | None = None,
         request_timeout: float = REQUEST_TIMEOUT_SECONDS,
     ) -> None:
@@ -93,6 +97,8 @@ class GatewayAgentService:
         self._owns_mcp_tool = mcp_tool is None
         self._request_timeout = request_timeout
         self._mcp_lock = asyncio.Lock()
+        self._mcp_error = ""
+        self._mcp_credential = None
 
         if chat_client is None and config.gateway_configured:
             if config.api_key:
@@ -119,6 +125,18 @@ class GatewayAgentService:
                 )
 
         self._chat_client = chat_client
+        header_provider = None
+        if mcp_tool is None and config.mcp_skill_hosted and not config.mcp_skill_config_error:
+            self._mcp_credential = credential_factory(
+                **({"client_id": config.mcp_skill_client_id} if config.mcp_skill_client_id else {})
+            )
+
+            def managed_identity_headers(_: dict[str, Any]) -> dict[str, str]:
+                assert self._mcp_credential is not None
+                token = self._mcp_credential.get_token(f"{config.mcp_skill_audience.rstrip('/')}/.default")
+                return {"Authorization": f"Bearer {token.token}"}
+
+            header_provider = managed_identity_headers
         self._mcp_tool = (
             mcp_tool
             if mcp_tool is not None
@@ -128,6 +146,7 @@ class GatewayAgentService:
                 allowed_tools=[MCP_TOOL_NAME],
                 load_prompts=False,
                 request_timeout=int(request_timeout),
+                header_provider=header_provider,
             )
         )
         self._agent = (
@@ -146,26 +165,42 @@ class GatewayAgentService:
         return self._mcp_tool
 
     async def _ensure_mcp_connected(self) -> None:
-        if getattr(self._mcp_tool, "is_connected", False):
+        if self._config.mcp_skill_config_error:
+            self._mcp_error = self._config.mcp_skill_config_error
+            raise McpSkillUnavailableError(self._mcp_error)
+        if getattr(self._mcp_tool, "is_connected", False) and not self._mcp_error:
             return
         async with self._mcp_lock:
-            if getattr(self._mcp_tool, "is_connected", False):
+            if getattr(self._mcp_tool, "is_connected", False) and not self._mcp_error:
                 return
             try:
-                await self._mcp_tool.connect()
+                if not getattr(self._mcp_tool, "is_connected", False):
+                    await self._mcp_tool.connect()
                 functions = list(getattr(self._mcp_tool, "functions", ()))
                 if not functions:
-                    raise McpSkillUnavailableError(
-                        f"MCP skill '{MCP_SKILL_NAME}' at {self._config.mcp_skill_url} exposed no tools."
-                    )
-            except McpSkillUnavailableError:
-                raise
+                    raise McpSkillUnavailableError("The MCP skill exposed no tools.")
+                self._mcp_error = ""
             except Exception as exc:
-                raise McpSkillUnavailableError(
-                    f"MCP Hosted Skill '{MCP_SKILL_NAME}' is unavailable at {self._config.mcp_skill_url}: {exc}"
-                ) from exc
+                self._mcp_error = HOSTED_SKILL_ERROR if self._config.mcp_skill_hosted else "Local MCP Hosted Skill is unavailable. Start the local skill and retry."
+                raise McpSkillUnavailableError(self._mcp_error) from exc
+
+    @property
+    def mcp_skill_status(self) -> str:
+        if self._config.mcp_skill_config_error:
+            return "not_configured"
+        if self._mcp_error:
+            return "unavailable"
+        if getattr(self._mcp_tool, "is_connected", False):
+            return "connected"
+        return "unverified"
+
+    @property
+    def mcp_skill_message(self) -> str:
+        return self._config.mcp_skill_config_error or self._mcp_error
 
     async def ensure_ready(self) -> None:
+        if self._config.mcp_skill_config_error:
+            await self._ensure_mcp_connected()
         if self._agent is None:
             raise GatewayNotConfiguredError(
                 "Azure AI Gateway is not configured. Set AI_GATEWAY_BASE_URL (or AZURE_AI_GATEWAY_HOST) and credentials."
@@ -181,27 +216,27 @@ class GatewayAgentService:
         except Exception as exc:
             msg = str(exc)
             if any(token in msg.lower() for token in ("non-empty", "exceed", "nul or control", "must be a utf-8")):
-                raise McpToolInputError(msg) from exc
+                raise McpToolInputError("The MCP skill rejected the input.") from exc
             try:
                 await self._mcp_tool.connect(reset=True)
                 raw_result = await self._mcp_tool.call_tool(MCP_TOOL_NAME, text=text)
             except Exception as retry_exc:
                 retry_msg = str(retry_exc)
                 if any(token in retry_msg.lower() for token in ("non-empty", "exceed", "nul or control", "must be a utf-8")):
-                    raise McpToolInputError(retry_msg) from retry_exc
-                raise McpSkillUnavailableError(
-                    f"MCP Hosted Skill '{MCP_SKILL_NAME}' failed at {self._config.mcp_skill_url}: {retry_exc}"
-                ) from retry_exc
+                    raise McpToolInputError("The MCP skill rejected the input.") from retry_exc
+                self._mcp_error = HOSTED_SKILL_ERROR if self._config.mcp_skill_hosted else "Local MCP Hosted Skill is unavailable. Start the local skill and retry."
+                raise McpSkillUnavailableError(self._mcp_error) from retry_exc
 
         text_payload = _extract_mcp_text(raw_result).strip()
         try:
             parsed = json.loads(text_payload)
         except json.JSONDecodeError as exc:
-            raise McpToolInputError(text_payload or "invalid_mcp_tool_output") from exc
+            raise McpToolInputError("invalid_mcp_tool_output") from exc
         if not isinstance(parsed, dict):
             raise McpToolInputError("invalid_mcp_tool_output")
         if "error" in parsed and "characters" not in parsed:
-            raise McpToolInputError(str(parsed["error"]))
+            raise McpToolInputError("The MCP skill rejected the input.")
+        self._mcp_error = ""
         return parsed
 
     async def aclose(self) -> None:
@@ -216,6 +251,8 @@ class GatewayAgentService:
             await self._chat_client.close()
         if self._owns_http_client:
             await self._http_client.aclose()
+        if self._mcp_credential is not None:
+            self._mcp_credential.close()
 
     async def stream_text(self, messages: Sequence[dict[str, str]]) -> AsyncIterator[str]:
         await self.ensure_ready()

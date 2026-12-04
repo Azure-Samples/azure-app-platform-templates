@@ -118,7 +118,9 @@ def test_index_and_health_include_security_headers() -> None:
             "gatewayConfigured": True,
             "model": "appservice-chat",
             "mcpSkill": "text-insights",
-            "mcpSkillUrl": "http://127.0.0.1:7071/runtime/webhooks/mcp",
+            "mcpSkillAuth": "local",
+            "mcpSkillStatus": "unverified",
+            "mcpSkillMessage": "",
         }
     assert service.closed is True
 
@@ -405,6 +407,82 @@ def test_direct_analyze_text_action_and_503_when_gateway_or_mcp_unavailable() ->
         )
         assert chat_mcp_503.status_code == 503
         assert chat_mcp_503.json()["error"] == "mcp_skill_unavailable"
+
+
+def test_hosted_skill_missing_auth_is_reported_without_secrets() -> None:
+    from config import load_config
+    from gateway import GatewayAgentService
+
+    config = load_config({
+        "AI_GATEWAY_BASE_URL": "https://gateway.example/openai/v1",
+        "AI_GATEWAY_API_KEY": "gateway-secret",
+        "MCP_SKILL_URL": "https://skill.example/runtime/webhooks/mcp",
+        "MCP_SKILL_AUTH": "incorrect-secret",
+    })
+    with TestClient(create_app(config, agent_service=GatewayAgentService(config))) as client:
+        health = client.get("/health")
+        assert health.json()["status"] == "degraded"
+        assert health.json()["mcpSkillStatus"] == "not_configured"
+        assert "not configured or authenticated" in health.json()["mcpSkillMessage"]
+        response = client.post(
+            "/api/chat/stream",
+            headers={"Origin": "http://127.0.0.1:8080"},
+            json={"messages": [{"role": "user", "content": "Hello"}]},
+        )
+        assert response.status_code == 503
+        assert "not configured or authenticated" in response.json()["message"]
+        assert "secret" not in health.text + response.text
+
+
+def test_hosted_skill_unauthorized_is_reported_without_upstream_details(monkeypatch, caplog) -> None:
+    import httpx2
+    import gateway
+    from agent_framework import MCPStreamableHTTPTool
+    from config import load_config
+    from gateway import GatewayAgentService
+    from types import SimpleNamespace
+
+    class FakeCredential:
+        def get_token(self, scope):
+            return SimpleNamespace(token="upstream-secret")
+
+        def close(self):
+            pass
+
+    def handle(request):
+        assert request.headers["authorization"] == "Bearer upstream-secret"
+        return httpx2.Response(401, text="upstream-secret")
+
+    client_transport = httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+
+    def create_tool(**kwargs):
+        return MCPStreamableHTTPTool(**kwargs, http_client=client_transport)
+
+    monkeypatch.setattr(gateway, "MCPStreamableHTTPTool", create_tool)
+
+    config = load_config({
+        "AI_GATEWAY_BASE_URL": "https://gateway.example/openai/v1",
+        "AI_GATEWAY_API_KEY": "gateway-secret",
+        "MCP_SKILL_URL": "https://skill.example/runtime/webhooks/mcp",
+        "MCP_SKILL_AUTH": "managed_identity",
+        "MCP_SKILL_AUDIENCE": "api://skill-application",
+    })
+    service = GatewayAgentService(config, credential_factory=FakeCredential)
+    with TestClient(create_app(config, agent_service=service)) as client:
+        assert client.get("/health").json()["mcpSkillStatus"] == "unverified"
+        response = client.post(
+            "/api/chat/stream",
+            headers={"Origin": "http://127.0.0.1:8080"},
+            json={"messages": [{"role": "user", "content": "Hello"}]},
+        )
+        assert response.status_code == 503
+        assert "not configured or authenticated" in response.json()["message"]
+        health = client.get("/health")
+        assert health.json()["status"] == "degraded"
+        assert health.json()["mcpSkillStatus"] == "unavailable"
+        assert "not configured or authenticated" in health.json()["mcpSkillMessage"]
+        assert "secret" not in response.text + health.text + caplog.text
+    asyncio.run(client_transport.aclose())
 
 
 def test_concurrency_limit_returns_429_when_all_stream_slots_are_busy() -> None:

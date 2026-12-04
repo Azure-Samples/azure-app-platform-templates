@@ -40,6 +40,23 @@ Browser UI (/) ──► FastAPI + Agent Framework (/api/chat/stream) ──► 
      ```
 3. Open `http://127.0.0.1:8080` in your browser or use the **Open web app** button in Run mode.
 
+## Connect a hosted skill
+
+The local skill remains the default. For a deployed skill, configure these non-secret Builder variables:
+
+```text
+MCP_SKILL_URL=https://<function-app>.azurewebsites.net/runtime/webhooks/mcp
+MCP_SKILL_AUTH=managed_identity
+MCP_SKILL_AUDIENCE=api://<function-entra-application-id>
+MCP_SKILL_CLIENT_ID=<user-assigned-identity-client-id>  # optional
+```
+
+The audience is the Application ID URI of the Function's Entra registration, not a token or a URL containing credentials. The URL must use HTTPS and cannot contain credentials, query parameters, or a fragment.
+
+Before deploying, assign a system- or user-assigned managed identity to Builder. Enable [Functions built-in Entra authentication](https://learn.microsoft.com/azure/azure-functions/functions-mcp-tutorial#enable-built-in-mcp-authentication-in-azure-portal), authorize that identity as an allowed client, and disable the MCP extension's system-key requirement **only after** Entra authentication is enforced. Use the registration's Application ID URI as the audience. Configure network access as needed. These steps are not provisioned by this starter; assigning an identity alone does not grant access.
+
+The default Functions MCP deployment requires a system key and will reject this connection until configured for Entra. Function keys in Builder variables are not supported: ordinary app variables are not a dedicated secret store. `/health` reports the connection as unverified until an MCP connection succeeds, and reports configuration or connection failures without credentials. A successful health response alone does not verify tool invocation. The chat and tool endpoints return an explicit error when the skill is unavailable.
+
 ## Run Tests
 
 ```bash
