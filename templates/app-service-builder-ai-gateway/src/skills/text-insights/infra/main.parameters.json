@@ -7,6 +7,15 @@
     },
     "location": {
       "value": "${AZURE_LOCATION}"
+    },
+    "builderClientId": {
+      "value": "${MCP_BUILDER_CLIENT_ID}"
+    },
+    "builderPrincipalId": {
+      "value": "${MCP_BUILDER_PRINCIPAL_ID}"
+    },
+    "skillAppClientId": {
+      "value": "${MCP_SKILL_APP_CLIENT_ID}"
     }
   }
 }

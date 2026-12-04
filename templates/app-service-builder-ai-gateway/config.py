@@ -45,9 +45,25 @@ def _merge_default_env(env: Mapping[str, str] | None) -> Mapping[str, str]:
 def _resolve_mcp_skill_url(source: Mapping[str, str]) -> str:
     explicit = source.get("MCP_SKILL_URL", "").strip()
     if explicit:
-        parsed = urlparse(explicit)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise ValueError("MCP_SKILL_URL must be a valid http or https URL.")
+        try:
+            parsed = urlparse(explicit)
+            host = parsed.hostname
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError("MCP_SKILL_URL must be a valid MCP endpoint URL without credentials.") from exc
+        if (
+            parsed.scheme not in ("http", "https")
+            or not host
+            or parsed.username is not None
+            or parsed.password is not None
+            or "?" in explicit
+            or "#" in explicit
+            or parsed.path != "/runtime/webhooks/mcp"
+            or any(c.isspace() for c in explicit)
+            or (port is not None and port == 0)
+            or (host.lower() not in ("localhost", "127.0.0.1", "::1") and parsed.scheme != "https")
+        ):
+            raise ValueError("MCP_SKILL_URL must be a valid MCP endpoint URL without credentials; hosted endpoints require HTTPS.")
         return explicit
     raw_port = (
         source.get("SKILL_TEXT_INSIGHTS_PORT", "").strip()
@@ -74,6 +90,43 @@ class SampleConfig:
     explicit_base_url: str | None = None
     builder_app_name: str = ""
     mcp_skill_url: str = DEFAULT_MCP_SKILL_URL
+    mcp_skill_auth: str = ""
+    mcp_skill_audience: str = ""
+    mcp_skill_client_id: str = ""
+
+    @property
+    def mcp_skill_hosted(self) -> bool:
+        return (urlparse(self.mcp_skill_url).hostname or "").lower() not in ("localhost", "127.0.0.1", "::1")
+
+    @property
+    def mcp_skill_config_error(self) -> str:
+        if not self.mcp_skill_hosted and not self.mcp_skill_auth:
+            return ""
+        audience = self.mcp_skill_audience
+        try:
+            parsed = urlparse(audience)
+            valid_audience = (
+                parsed.scheme in ("api", "https")
+                and bool(parsed.hostname)
+                and parsed.username is None
+                and parsed.password is None
+                and not parsed.query
+                and not parsed.fragment
+                and parsed.port is None
+                and not audience.endswith("/.default")
+                and not any(c.isspace() for c in audience)
+            )
+            if self.mcp_skill_client_id:
+                _require_uuid(self.mcp_skill_client_id, "MCP_SKILL_CLIENT_ID")
+        except ValueError:
+            valid_audience = False
+        if self.mcp_skill_auth != "managed_identity" or not valid_audience or not self.mcp_skill_hosted:
+            return (
+                "Hosted skill not configured or authenticated. Set MCP_SKILL_URL, "
+                "MCP_SKILL_AUTH=managed_identity and MCP_SKILL_AUDIENCE; assign and authorize "
+                "the Builder identity and enable Functions Entra authentication."
+            )
+        return ""
 
     @property
     def gateway_configured(self) -> bool:
@@ -232,6 +285,9 @@ def load_config(
         explicit_base_url=explicit_base_url,
         builder_app_name=builder_app_name,
         mcp_skill_url=mcp_skill_url,
+        mcp_skill_auth=source.get("MCP_SKILL_AUTH", "").strip(),
+        mcp_skill_audience=source.get("MCP_SKILL_AUDIENCE", "").strip(),
+        mcp_skill_client_id=source.get("MCP_SKILL_CLIENT_ID", "").strip(),
     )
 
 

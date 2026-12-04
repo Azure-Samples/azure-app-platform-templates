@@ -9,6 +9,18 @@ param environmentName string
 @description('Primary Azure region for all resources.')
 param location string
 
+@minLength(36)
+@maxLength(36)
+param builderClientId string
+
+@minLength(36)
+@maxLength(36)
+param builderPrincipalId string
+
+@minLength(36)
+@maxLength(36)
+param skillAppClientId string
+
 var normalizedEnv = replace(replace(toLower(environmentName), '_', '-'), ' ', '-')
 var resourceToken = take('${take(normalizedEnv, 14)}-${take(uniqueString(subscription().id, environmentName, location), 8)}', 24)
 var baseTags = {
@@ -29,6 +41,10 @@ module skillResources './resources.bicep' = {
     location: location
     resourceToken: resourceToken
     serviceTagValue: 'text-insights'
+    builderClientId: builderClientId
+    builderPrincipalId: builderPrincipalId
+    skillAppClientId: skillAppClientId
+    tenantId: tenant().tenantId
   }
 }
 

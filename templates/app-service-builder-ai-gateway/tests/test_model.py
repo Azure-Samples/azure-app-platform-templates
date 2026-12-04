@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -166,3 +167,127 @@ def test_gateway_agent_service_initializes_default_openai_client_with_api_key() 
             await service.aclose()
 
     asyncio.run(build_and_close())
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://skill.example/runtime/webhooks/mcp?code=secret",
+        "https://user:secret@skill.example/runtime/webhooks/mcp",
+        "https://skill.example/runtime/webhooks/mcp#secret",
+        "http://skill.example/runtime/webhooks/mcp",
+        "https://skill.example/secret",
+    ],
+)
+def test_skill_url_rejects_credentials_and_insecure_remote_urls(url: str) -> None:
+    with pytest.raises(ValueError, match="MCP_SKILL_URL") as error:
+        load_config(valid_env() | {"MCP_SKILL_URL": url}, now=fixed_now())
+    assert "secret" not in str(error.value)
+
+
+def hosted_config(**overrides: str):
+    return load_config(
+        valid_env()
+        | {
+            "MCP_SKILL_URL": "https://skill.example/runtime/webhooks/mcp",
+            "MCP_SKILL_AUTH": "managed_identity",
+            "MCP_SKILL_AUDIENCE": "api://skill-application",
+        }
+        | overrides,
+        now=fixed_now(),
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"MCP_SKILL_AUTH": ""},
+        {"MCP_SKILL_AUTH": "unknown"},
+        {"MCP_SKILL_AUDIENCE": ""},
+        {"MCP_SKILL_AUDIENCE": "api://skill?secret=token"},
+        {"MCP_SKILL_CLIENT_ID": "not-a-uuid"},
+    ],
+)
+def test_hosted_skill_requires_valid_identity_configuration(overrides: dict[str, str]) -> None:
+    config = hosted_config(**overrides)
+    assert "not configured or authenticated" in config.mcp_skill_config_error
+
+
+def test_hosted_skill_authenticates_mcp_handshake_and_invocation(monkeypatch) -> None:
+    import httpx2
+    import gateway
+    from agent_framework import MCPStreamableHTTPTool
+
+    requests = []
+    credential_calls = []
+    token = ["test-token-not-for-logs"]
+
+    class FakeCredential:
+        def __init__(self, **kwargs):
+            credential_calls.append(kwargs)
+
+        def get_token(self, scope):
+            credential_calls.append(scope)
+            return SimpleNamespace(token=token[0])
+
+        def close(self):
+            credential_calls.append("closed")
+
+    def handle(request):
+        requests.append(request)
+        assert request.headers["authorization"] == f"Bearer {token[0]}"
+        if request.method == "DELETE":
+            return httpx2.Response(200)
+        if request.method == "GET":
+            return httpx2.Response(405)
+        payload = json.loads(request.content)
+        method = payload.get("method")
+        if method == "notifications/initialized":
+            return httpx2.Response(202)
+        if method == "server/discover":
+            return httpx2.Response(
+                200,
+                headers={"content-type": "application/json"},
+                json={"jsonrpc": "2.0", "id": payload["id"], "error": {"code": -32601, "message": "Method not found"}},
+            )
+        results = {
+            "initialize": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "skill", "version": "1"},
+            },
+            "ping": {},
+            "tools/list": {"tools": [{"name": "analyze_text", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}}]},
+            "tools/call": {"content": [{"type": "text", "text": '{"characters":4,"words":1}'}]},
+        }
+        return httpx2.Response(
+            200,
+            headers={"content-type": "application/json", "mcp-session-id": "session-1"},
+            json={"jsonrpc": "2.0", "id": payload["id"], "result": results[method]},
+        )
+
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+
+    def create_tool(**kwargs):
+        return MCPStreamableHTTPTool(**kwargs, http_client=client)
+
+    monkeypatch.setattr(gateway, "MCPStreamableHTTPTool", create_tool)
+    config = hosted_config(MCP_SKILL_CLIENT_ID="11111111-2222-3333-4444-555555555555")
+
+    async def run():
+        service = GatewayAgentService(config, credential_factory=FakeCredential)
+        try:
+            assert (await service.analyze_text("test"))["characters"] == 4
+            assert service.mcp_skill_status == "connected"
+            assert service.mcp_skill_last_successful_call_at is not None
+            token[0] = "refreshed-token"
+            assert (await service.analyze_text("test"))["characters"] == 4
+        finally:
+            await service.aclose()
+            await client.aclose()
+
+    asyncio.run(run())
+    assert credential_calls[0] == {"client_id": config.mcp_skill_client_id}
+    assert "api://skill-application/.default" in credential_calls
+    assert credential_calls[-1] == "closed"
+    assert len(requests) >= 3
