@@ -36,6 +36,7 @@ module skillResources './resources.bicep' = {
     skillAppClientId: skillAppClientId
     allowedClientId: allowedClientId
     allowedPrincipalId: allowedPrincipalId
+    tenantId: tenant().tenantId
   }
 }
 

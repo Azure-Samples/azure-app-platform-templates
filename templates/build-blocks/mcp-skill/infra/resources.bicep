@@ -8,6 +8,9 @@ param serviceTagValue string
 param skillAppClientId string = ''
 param allowedClientId string = ''
 param allowedPrincipalId string = ''
+param tenantId string
+
+var enableEntraAuth = !empty(skillAppClientId) && !empty(allowedClientId) && !empty(allowedPrincipalId)
 
 var cleanToken = replace(toLower(resourceToken), '-', '')
 var storageName = take('st${cleanToken}${uniqueString(resourceGroup().id)}', 24)
@@ -149,7 +152,7 @@ resource functionApp 'Microsoft.Web/sites@2024-04-01' = {
   }
 }
 
-resource functionAuth 'Microsoft.Web/sites/config@2022-09-01' = if (!empty(skillAppClientId) && !empty(allowedClientId) && !empty(allowedPrincipalId)) {
+resource functionAuth 'Microsoft.Web/sites/config@2022-09-01' = if (enableEntraAuth) {
   parent: functionApp
   name: 'authsettingsV2'
   properties: {
@@ -168,7 +171,7 @@ resource functionAuth 'Microsoft.Web/sites/config@2022-09-01' = if (!empty(skill
         enabled: true
         registration: {
           clientId: skillAppClientId
-          openIdIssuer: '${environment().authentication.loginEndpoint}${tenant().tenantId}/v2.0'
+          openIdIssuer: '${environment().authentication.loginEndpoint}${tenantId}/v2.0'
         }
         validation: {
           allowedAudiences: [

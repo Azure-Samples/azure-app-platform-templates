@@ -43,9 +43,10 @@ def test_optional_entra_parameters_compile(tmp_path, skill, with_entra):
         check=True, capture_output=True, text=True,
     ).stdout)
     auth = next(resource for resource in compiled["resources"] if "authsettingsV2" in resource["name"])
+    assert auth["condition"] == "[variables('enableEntraAuth')]"
     for name in values:
         assert compiled["parameters"][name]["defaultValue"] == ""
-        assert f"not(empty(parameters('{name}')))" in auth["condition"]
+        assert f"not(empty(parameters('{name}')))" in compiled["variables"]["enableEntraAuth"]
     policy = auth["properties"]
     assert policy["globalValidation"] == {
         "requireAuthentication": True, "unauthenticatedClientAction": "Return401",
