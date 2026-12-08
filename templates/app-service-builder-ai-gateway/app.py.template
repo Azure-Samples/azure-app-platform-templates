@@ -85,14 +85,22 @@ def create_app(
 
     @app.get("/health")
     async def health() -> JSONResponse:
+        skill_status = getattr(service, "mcp_skill_status", "not_configured" if resolved_config.mcp_skill_config_error else "unverified")
+        skill_message = getattr(service, "mcp_skill_message", resolved_config.mcp_skill_config_error)
+        if resolved_config.mcp_skill_hosted and skill_status == "unverified":
+            skill_message = "Hosted skill connection has not been verified."
         return JSONResponse(
             {
-                "status": "expired" if resolved_config.is_expired() else "ok",
-                "gateway": resolved_config.gateway_host,
+                "status": "expired" if resolved_config.is_expired() else (
+                    "degraded" if skill_status in ("not_configured", "unavailable") or (resolved_config.mcp_skill_hosted and skill_status == "unverified") else "ok"
+                ),
                 "gatewayConfigured": resolved_config.gateway_configured,
                 "model": resolved_config.model,
                 "mcpSkill": MCP_SKILL_NAME,
-                "mcpSkillUrl": resolved_config.mcp_skill_url,
+                "mcpSkillAuth": "invalid" if resolved_config.mcp_skill_config_error else resolved_config.mcp_skill_auth_mode,
+                "mcpSkillStatus": skill_status,
+                "mcpSkillMessage": skill_message,
+                "mcpSkillLastSuccessfulCallAt": getattr(service, "mcp_skill_last_successful_call_at", None),
             },
             headers={"Cache-Control": "no-store"},
         )
@@ -249,10 +257,9 @@ def create_app(
                 status_code=503,
                 headers={"Cache-Control": "no-store"},
             )
-        except Exception as exc:
-            err_msg = str(exc).strip() or "The gateway request did not complete."
+        except Exception:
             return JSONResponse(
-                {"status": "error", "error": "gateway_unavailable", "message": err_msg},
+                {"status": "error", "error": "gateway_unavailable", "message": "The gateway request did not complete."},
                 status_code=503,
                 headers={"Cache-Control": "no-store"},
             )
@@ -348,11 +355,10 @@ def create_app(
                 status_code=503,
                 headers={"Cache-Control": "no-store"},
             )
-        except Exception as exc:
+        except Exception:
             semaphore.release()
-            err_msg = str(exc).strip() or "The gateway request did not complete."
             return JSONResponse(
-                {"error": "gateway_unavailable", "message": err_msg},
+                {"error": "gateway_unavailable", "message": "The gateway request did not complete."},
                 status_code=503,
                 headers={"Cache-Control": "no-store"},
             )
@@ -365,13 +371,12 @@ def create_app(
                     async for delta in stream_iter:
                         yield sse_frame("delta", {"text": delta})
                 yield sse_frame("done", {})
-            except Exception as exc:
-                err_msg = str(exc).strip() or "The gateway request did not complete."
+            except Exception:
                 yield sse_frame(
                     "error",
                     {
                         "code": "upstream_unavailable",
-                        "message": err_msg,
+                        "message": "The gateway request did not complete.",
                     },
                 )
 

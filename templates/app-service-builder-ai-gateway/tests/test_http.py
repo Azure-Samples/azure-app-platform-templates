@@ -114,11 +114,13 @@ def test_index_and_health_include_security_headers() -> None:
         assert health.status_code == 200
         assert health.json() == {
             "status": "ok",
-            "gateway": "sample-gw.ai.gateway.azure.com",
             "gatewayConfigured": True,
             "model": "appservice-chat",
             "mcpSkill": "text-insights",
-            "mcpSkillUrl": "http://127.0.0.1:7071/runtime/webhooks/mcp",
+            "mcpSkillAuth": "local",
+            "mcpSkillStatus": "unverified",
+            "mcpSkillMessage": "",
+            "mcpSkillLastSuccessfulCallAt": None,
         }
     assert service.closed is True
 

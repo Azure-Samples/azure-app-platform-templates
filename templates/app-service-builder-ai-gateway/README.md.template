@@ -25,8 +25,7 @@ Browser UI (/) ──► FastAPI + Agent Framework (/api/chat/stream) ──► 
 
 1. Connect an Azure AI Gateway and model in the **Connect** step (which writes `.env` / `src/agent/.env`), or configure `.env` manually:
    ```bash
-   AI_GATEWAY_BASE_URL=https://<gateway>.gateway.ai.azure.com/openai/v1
-   AI_GATEWAY_API_KEY=<key>
+   AI_GATEWAY_BASE_URL=https://<gateway>.ai.gateway.azure.com/default/models/openai/v1
    AI_GATEWAY_MODEL=gpt-5-mini
    ```
 2. Start the app:
@@ -39,6 +38,44 @@ Browser UI (/) ──► FastAPI + Agent Framework (/api/chat/stream) ──► 
      .\scripts\dev-start.ps1
      ```
 3. Open `http://127.0.0.1:8080` in your browser or use the **Open web app** button in Run mode.
+
+## Gateway and hosted skill authentication
+
+Keyless model calls use asynchronous `DefaultAzureCredential` locally or with a system-assigned managed identity. Set `AZURE_CLIENT_ID` only for a user-assigned managed identity. Grant the caller the gateway invocation role described in the [Entra ID and RBAC lab](https://github.com/Azure/aigateway/tree/main/docs/labs/11-entra-rbac). The token scope is `https://azure-api.net/aigateway/.default`, not the Azure AI Services scope. `AI_GATEWAY_TOKEN_SCOPE` can override it for a gateway with a different configured audience.
+
+An explicit `AI_GATEWAY_API_KEY` (or `AZURE_AI_GATEWAY_API_KEY`) still uses the `api-key` header when the gateway permits local authentication (`disableLocalAuth: false`). Do not put keys in URLs.
+
+The default local skill at `http://127.0.0.1:7071/runtime/webhooks/mcp` needs no authentication while running `func start`. For the recommended hosted path, federate the skill through your gateway and configure:
+
+```bash
+MCP_SKILL_URL=https://<gateway>.ai.gateway.azure.com/default/toolservers/text-insights/mcp
+MCP_SKILL_AUTH=aigateway_entra
+```
+
+MCP tokens use the gateway audience `https://azure-api.net/aigateway` by default. An empty auth mode, or `managed_identity` with that default audience, also selects Gateway Entra authentication for this URL on the configured gateway host. Discovery accepts `analyze_text` or a single namespaced tool such as `text_insights_analyze_text`; unrelated tools are not exposed to the agent. To use gateway local authentication instead, set `MCP_SKILL_AUTH=aigateway_key` and supply the gateway API key.
+
+For direct Function EasyAuth, bring an existing Entra application and authorize the Builder identity:
+
+```bash
+azd env set MCP_SKILL_APP_CLIENT_ID <existing-skill-app-id>
+azd env set MCP_BUILDER_CLIENT_ID <builder-identity-client-id>
+azd env set MCP_BUILDER_PRINCIPAL_ID <builder-identity-object-id>
+azd up
+```
+
+Run these commands from `src/skills/text-insights`, then configure the Builder:
+
+```bash
+MCP_SKILL_URL=https://<function-app>.azurewebsites.net/runtime/webhooks/mcp
+MCP_SKILL_AUTH=managed_identity
+MCP_SKILL_AUDIENCE=api://<existing-skill-app-id>
+# Optional for a user-assigned identity:
+MCP_SKILL_CLIENT_ID=<builder-identity-client-id>
+```
+
+All three deployment parameters must be populated to enable restricted EasyAuth with `Return401`. Partial or empty values leave the existing deployment unchanged. No Entra apps are created and no Graph permissions are needed. The MCP extension's System-key protection remains enabled by default, including when EasyAuth is enabled. For keyless direct calls, separately verify the deployed EasyAuth audience and caller restrictions before configuring the MCP extension to stop requiring a System key. Otherwise, configure the gateway's backend credential to supply the Function System key in a header. These templates do not remove that protection automatically.
+
+Hosted skill URLs require HTTPS and reject embedded credentials, query strings (including `?code=`), and fragments. `/health` reports `mcpSkillAuth`, `mcpSkillStatus`, a sanitized `mcpSkillMessage`, and `mcpSkillLastSuccessfulCallAt`. A connection is not a successful tool call: the timestamp remains empty until `analyze_text` returns valid metrics. Hosted connections are reported as degraded until verified. Endpoint URLs and raw upstream errors are not returned.
 
 ## Run Tests
 
