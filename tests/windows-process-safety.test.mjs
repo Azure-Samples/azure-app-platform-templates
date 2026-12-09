@@ -569,3 +569,228 @@ test("a Windows Git archive produces runnable Unix startup scripts", {
     assert.match(result.stdout, /Usage:/);
   }
 });
+
+test("dealership web next.config.ts pins turbopack.root to src/web", async () => {
+  const webRoot = path.resolve(templates, "dealership-e2e", "src", "web");
+  const configSource = await readFile(path.join(webRoot, "next.config.ts"), "utf8");
+  assert.match(configSource, /fileURLToPath\(new URL\(["']\.["'],\s*import\.meta\.url\)\)/);
+  assert.match(configSource, /turbopack:\s*\{\s*root:\s*webRoot\s*\}/);
+});
+
+for (const name of ["dealership-e2e", "shared/dealer"]) {
+  test(`${name} pwsh starts web concurrently with skills and agent and cleans up on failure`, {
+    skip: spawnSync("pwsh", ["-NoProfile", "-Command", "exit 0"]).status !== 0 && "PowerShell is required",
+    timeout: 90_000,
+  }, async t => {
+    const root = await mkdtemp(path.join(tmpdir(), "dealer-parallel-pwsh-"));
+    const scripts = path.join(root, "scripts");
+    const bin = path.join(root, "bin");
+    const state = path.join(root, ".dev-run", "processes.json");
+    await mkdir(scripts, { recursive: true });
+    await mkdir(bin, { recursive: true });
+    await mkdir(path.join(root, "src", "web"), { recursive: true });
+    await mkdir(path.join(root, "src", "agent"), { recursive: true });
+    await writeFile(path.join(scripts, "load-ports.ps1"), "function Import-AppPorts($Root) {}\n");
+    await cp(path.join(templates, name, "scripts", "dev-start.ps1"), path.join(scripts, "dev-start.ps1"));
+    if (process.platform === "win32") {
+      await cp(path.join(templates, name, "scripts", "dev-stop.ps1"), path.join(scripts, "dev-stop.ps1"));
+    } else {
+      await writeFile(path.join(scripts, "dev-stop.ps1"), [
+        "$ErrorActionPreference = 'Stop'",
+        "$State = Join-Path (Split-Path -Parent $PSScriptRoot) '.dev-run/processes.json'",
+        "if (Test-Path -LiteralPath $State) {",
+        "  $items = @(Get-Content -LiteralPath $State -Raw | ConvertFrom-Json)",
+        "  foreach ($item in $items) {",
+        "    if ($item.pid) { Stop-Process -Id ([int]$item.pid) -Force -ErrorAction SilentlyContinue }",
+        "  }",
+        "  Remove-Item -LiteralPath $State -Force",
+        "}",
+        "exit 0",
+      ].join("\n"));
+    }
+
+    await writeFile(
+      path.join(root, "src", "agent", ".env"),
+      "AZURE_AI_GATEWAY_ENDPOINT=https://gateway.example.test\nAZURE_AI_GATEWAY_API_KEY=fixture\n",
+    );
+    for (const skill of ["inventory-search", "trade-in-value", "rate-sheet", "deal-doc"]) {
+      const directory = path.join(root, "src", "skills", skill);
+      await mkdir(directory, { recursive: true });
+      await writeFile(
+        path.join(directory, "local.settings.json"),
+        JSON.stringify({ Values: { AZURE_FUNCTIONS_AGENTS_PROVIDER: "foundry" } }),
+      );
+    }
+
+    const azuriteScript = path.join(root, "azurite-fixture.cjs");
+    await writeFile(azuriteScript, [
+      "const net = require('node:net');",
+      "for (const flag of ['--blobPort', '--queuePort', '--tablePort']) {",
+      "  const port = Number(process.argv[process.argv.indexOf(flag) + 1]);",
+      "  net.createServer().listen(port, '127.0.0.1');",
+      "}",
+    ].join("\n"));
+
+    const npmDriver = path.join(root, "npm-driver.cjs");
+    await writeFile(npmDriver, [
+      "const fs = require('node:fs'), http = require('node:http'), path = require('node:path');",
+      "const args = process.argv.slice(2);",
+      "if (args[0] === 'install') {",
+      "  fs.writeFileSync(process.env.NPM_REGISTRY_MARKER, process.env.npm_config_registry || '');",
+      "  if (process.env.NPM_INSTALL_FAIL === '1') {",
+      "    const waitSkill = () => {",
+      "      if (!fs.existsSync(process.env.FIRST_SKILL_STARTED)) return setTimeout(waitSkill, 30);",
+      "      console.error('simulated npm install failure');",
+      "      process.exit(21);",
+      "    };",
+      "    waitSkill();",
+      "    return;",
+      "  }",
+      "  fs.mkdirSync(path.join('node_modules', '.bin'), { recursive: true });",
+      "  fs.mkdirSync(path.join('node_modules', 'next', 'dist', 'bin'), { recursive: true });",
+      "  fs.writeFileSync(path.join('node_modules', '.bin', 'next.cmd'), '@echo off\\r\\n');",
+      "  fs.writeFileSync(path.join('node_modules', '.bin', 'next'), '#!/usr/bin/env sh\\n', { mode: 0o755 });",
+      "  fs.writeFileSync(path.join('node_modules', 'next', 'dist', 'bin', 'next'), '');",
+      "  process.exit(0);",
+      "}",
+      "if (args[0] === 'run' && args[1] === 'dev') {",
+      "  const port = Number(args[args.length - 1]);",
+      "  http.createServer((_req, res) => {",
+      "    if (process.env.WEB_HTTP_SERVED) fs.writeFileSync(process.env.WEB_HTTP_SERVED, 'ok');",
+      "    res.writeHead(200);",
+      "    res.end('dealer-web-ready');",
+      "  }).listen(port, '127.0.0.1');",
+      "}",
+    ].join("\n"));
+
+    const uvDriver = path.join(root, "uv-driver.cjs");
+    await writeFile(uvDriver, [
+      "const fs = require('node:fs'), net = require('node:net'), path = require('node:path');",
+      "const cwdName = path.basename(process.cwd());",
+      "if (cwdName === 'inventory-search') {",
+      "  fs.writeFileSync(process.env.FIRST_SKILL_STARTED, '1');",
+      "  const poll = () => {",
+      "    if (!fs.existsSync(process.env.WEB_HTTP_SERVED)) return setTimeout(poll, 30);",
+      "    if (process.env.FAIL_SKILL_AFTER_WEB === '1') {",
+      "      console.error('skill failed after web started');",
+      "      process.exit(19);",
+      "    }",
+      "    const port = Number(process.argv[process.argv.length - 1]);",
+      "    net.createServer().listen(port, '127.0.0.1');",
+      "  };",
+      "  poll();",
+      "} else if (cwdName === 'agent') {",
+      "  net.createServer().listen(Number(process.env.AGENT_PORT), '127.0.0.1');",
+      "} else {",
+      "  const port = Number(process.argv[process.argv.length - 1]);",
+      "  net.createServer().listen(port, '127.0.0.1');",
+      "}",
+    ].join("\n"));
+
+    if (process.platform === "win32") {
+      const azuriteMod = path.join(bin, "node_modules", "azurite", "dist", "src");
+      await mkdir(azuriteMod, { recursive: true });
+      await cp(azuriteScript, path.join(azuriteMod, "azurite.js"));
+      await link(process.execPath, path.join(bin, "node.exe"));
+      await writeFile(path.join(bin, "azurite.cmd"), "@echo off\r\nexit /b 0\r\n");
+      await writeFile(path.join(bin, "func.cmd"), "@echo off\r\necho 4.0.0\r\n");
+      await writeFile(path.join(bin, "npm.cmd"), `@echo off\r\n"${process.execPath}" "${npmDriver}" %*\r\n`);
+      await writeFile(path.join(bin, "uv.cmd"), `@echo off\r\n"${process.execPath}" "${uvDriver}" %*\r\n`);
+    } else {
+      await writeFile(path.join(bin, "azurite"), `#!/usr/bin/env bash\nexec "${process.execPath}" "${azuriteScript}" "$@"\n`, { mode: 0o755 });
+      await writeFile(path.join(bin, "func"), "#!/usr/bin/env bash\necho 4.0.0\n", { mode: 0o755 });
+      await writeFile(path.join(bin, "npm"), `#!/usr/bin/env bash\nexec "${process.execPath}" "${npmDriver}" "$@"\n`, { mode: 0o755 });
+      await writeFile(path.join(bin, "uv"), `#!/usr/bin/env bash\nexec "${process.execPath}" "${uvDriver}" "$@"\n`, { mode: 0o755 });
+    }
+
+    const portNames = [
+      "WEB_PORT", "AGENT_PORT", "INVENTORY_SEARCH_PORT", "TRADE_IN_VALUE_PORT", "RATE_SHEET_PORT",
+      "DEAL_DOC_PORT", "AZURITE_BLOB_PORT", "AZURITE_QUEUE_PORT", "AZURITE_TABLE_PORT",
+    ];
+    const probes = [];
+    for (let index = 0; index < portNames.length; index++) {
+      const probe = net.createServer();
+      await new Promise((resolve, reject) => probe.once("error", reject).listen(0, "127.0.0.1", resolve));
+      probes.push(probe);
+    }
+    const ports = probes.map(probe => probe.address().port);
+    await Promise.all(probes.map(probe => new Promise((resolve, reject) =>
+      probe.close(error => error ? reject(error) : resolve()))));
+
+    const env = {
+      ...process.env,
+      PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+      PIP_INDEX_URL: "https://packages.example.test/simple",
+      MICROSOFT_CORPORATE_NPM_REGISTRY: "https://npm.example.test/",
+      NPM_REGISTRY_MARKER: path.join(root, "npm-registry"),
+      WEB_HTTP_SERVED: path.join(root, "web-http-served"),
+      FIRST_SKILL_STARTED: path.join(root, "first-skill-started"),
+      ...Object.fromEntries(portNames.map((key, index) => [key, String(ports[index])])),
+    };
+    delete env.npm_config_registry;
+    delete env.NPM_CONFIG_REGISTRY;
+    delete env.DEALER_REPO_ROOT;
+    delete env.DEALER_SCRIPT_DIR;
+    delete env.FORCE_CLEAN;
+
+    const invoke = (script, args = [], extraEnv = {}) => spawnSync("pwsh", [
+      "-NoProfile", "-File", path.join(scripts, `${script}.ps1`), ...args,
+    ], { encoding: "utf8", env: { ...env, ...extraEnv }, timeout: 45_000 });
+
+    t.after(async () => {
+      try {
+        await readFile(state);
+        invoke("dev-stop");
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const started = invoke("dev-start");
+    assert.equal(started.status, 0, `${started.stdout}\n${started.stderr}`);
+    assert.equal(await readFile(path.join(root, "npm-registry"), "utf8"), "https://npm.example.test/");
+    assert.equal(await readFile(path.join(root, "web-http-served"), "utf8"), "ok");
+    assert.match(started.stdout, /\[phase\] web: installing npm dependencies\.\.\./);
+    assert.match(started.stdout, new RegExp(`\\[phase\\] web: npm dependencies ready \\(\\d+\\.\\ds\\); starting Next\\.js on port ${ports[0]}\\.\\.\\.`));
+    assert.match(started.stdout, new RegExp(`\\[phase\\] web: listening on http://127\\.0\\.0\\.1:${ports[0]} \\(\\d+\\.\\ds\\)`));
+    assert.match(started.stdout, new RegExp(`\\[phase\\] skill/inventory-search: starting Functions host on port ${ports[2]}\\.\\.\\.`));
+    assert.match(started.stdout, /\[phase\] agent: syncing Python environment\.\.\./);
+    assert.match(started.stdout, new RegExp(`\\[phase\\] agent: listening on http://127\\.0\\.0\\.1:${ports[1]} \\(\\d+\\.\\ds\\)`));
+
+    const tracked = JSON.parse(await readFile(state, "utf8"));
+    assert.equal(Array.isArray(tracked), true);
+    for (const expectedName of ["web", "agent", "inventory-search", "trade-in-value", "rate-sheet", "deal-doc", "azurite"]) {
+      const match = tracked.find(entry => entry.name === expectedName);
+      assert.ok(match && match.pid > 0 && match.startedAt, `missing tracked ${expectedName}`);
+    }
+
+    const stopped = invoke("dev-stop");
+    assert.equal(stopped.status, 0, `${stopped.stdout}\n${stopped.stderr}`);
+    await assert.rejects(readFile(state), { code: "ENOENT" });
+
+    await rm(path.join(root, "web-http-served"), { force: true });
+    await rm(path.join(root, "first-skill-started"), { force: true });
+    const failedSkill = invoke("dev-start", [], { FAIL_SKILL_AFTER_WEB: "1" });
+    assert.notEqual(failedSkill.status, 0);
+    await assert.rejects(readFile(state), { code: "ENOENT" });
+
+    await rm(path.join(root, "web-http-served"), { force: true });
+    await rm(path.join(root, "first-skill-started"), { force: true });
+    const failedNpm = invoke("dev-start", ["-Clean"], { NPM_INSTALL_FAIL: "1" });
+    assert.notEqual(failedNpm.status, 0);
+    assert.match(`${failedNpm.stdout}\n${failedNpm.stderr}`, /simulated npm install failure/);
+    await assert.rejects(readFile(state), { code: "ENOENT" });
+
+    for (const port of ports) {
+      const listening = await new Promise((resolve, reject) => {
+        const socket = net.connect({ host: "127.0.0.1", port });
+        socket.setTimeout(2_000);
+        socket.once("connect", () => { socket.destroy(); resolve(true); });
+        socket.once("error", error => error.code === "ECONNREFUSED" ? resolve(false) : reject(error));
+        socket.once("timeout", () => { socket.destroy(); reject(new Error("Port check timed out")); });
+      });
+      assert.equal(listening, false, `port ${port} remained open after failure cleanup`);
+    }
+  });
+}
