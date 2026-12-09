@@ -5,6 +5,13 @@ param location string = resourceGroup().location
 param resourceToken string
 param serviceTagValue string
 
+param skillAppClientId string = ''
+param allowedClientId string = ''
+param allowedPrincipalId string = ''
+param tenantId string
+
+var enableEntraAuth = !empty(skillAppClientId) && !empty(allowedClientId) && !empty(allowedPrincipalId)
+
 var cleanToken = replace(toLower(resourceToken), '-', '')
 var storageName = take('st${cleanToken}${uniqueString(resourceGroup().id)}', 24)
 var functionAppName = take('func-${resourceToken}', 60)
@@ -141,6 +148,47 @@ resource functionApp 'Microsoft.Web/sites@2024-04-01' = {
           value: appInsights.properties.ConnectionString
         }
       ]
+    }
+  }
+}
+
+resource functionAuth 'Microsoft.Web/sites/config@2022-09-01' = if (enableEntraAuth) {
+  parent: functionApp
+  name: 'authsettingsV2'
+  properties: {
+    platform: {
+      enabled: true
+    }
+    globalValidation: {
+      requireAuthentication: true
+      unauthenticatedClientAction: 'Return401'
+    }
+    httpSettings: {
+      requireHttps: true
+    }
+    identityProviders: {
+      azureActiveDirectory: {
+        enabled: true
+        registration: {
+          clientId: skillAppClientId
+          openIdIssuer: '${environment().authentication.loginEndpoint}${tenantId}/v2.0'
+        }
+        validation: {
+          allowedAudiences: [
+            'api://${skillAppClientId}'
+          ]
+          defaultAuthorizationPolicy: {
+            allowedApplications: [
+              allowedClientId
+            ]
+            allowedPrincipals: {
+              identities: [
+                allowedPrincipalId
+              ]
+            }
+          }
+        }
+      }
     }
   }
 }

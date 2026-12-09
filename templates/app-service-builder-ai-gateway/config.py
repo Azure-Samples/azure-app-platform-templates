@@ -18,6 +18,8 @@ APP_HOST_SUFFIX = ".app.westus2.builderapps.dev"
 GATEWAY_HOST_SUFFIX = ".ai.gateway.azure.com"
 MODEL_ALIAS = "appservice-chat"
 DEFAULT_MCP_SKILL_URL = "http://127.0.0.1:7071/runtime/webhooks/mcp"
+AI_GATEWAY_AUDIENCE = "https://azure-api.net/aigateway"
+AI_GATEWAY_TOKEN_SCOPE = f"{AI_GATEWAY_AUDIENCE}/.default"
 MAX_TTL = timedelta(hours=2)
 NIL_UUID = uuid.UUID(int=0)
 
@@ -46,8 +48,18 @@ def _resolve_mcp_skill_url(source: Mapping[str, str]) -> str:
     explicit = source.get("MCP_SKILL_URL", "").strip()
     if explicit:
         parsed = urlparse(explicit)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise ValueError("MCP_SKILL_URL must be a valid http or https URL.")
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or "?" in explicit
+            or "#" in explicit
+            or any(c.isspace() for c in explicit)
+            or parsed.port == 0
+            or (parsed.hostname.lower() not in ("localhost", "127.0.0.1", "::1") and parsed.scheme != "https")
+        ):
+            raise ValueError("MCP_SKILL_URL must not contain credentials, query or fragment; hosted endpoints require HTTPS.")
         return explicit
     raw_port = (
         source.get("SKILL_TEXT_INSIGHTS_PORT", "").strip()
@@ -74,6 +86,62 @@ class SampleConfig:
     explicit_base_url: str | None = None
     builder_app_name: str = ""
     mcp_skill_url: str = DEFAULT_MCP_SKILL_URL
+    gateway_token_scope: str = AI_GATEWAY_TOKEN_SCOPE
+    mcp_skill_auth: str = ""
+    mcp_skill_audience: str = ""
+    mcp_skill_client_id: str = ""
+
+    @property
+    def mcp_skill_hosted(self) -> bool:
+        return (urlparse(self.mcp_skill_url).hostname or "").lower() not in ("localhost", "127.0.0.1", "::1")
+
+    @property
+    def mcp_skill_auth_mode(self) -> str:
+        if not self.mcp_skill_hosted and not self.mcp_skill_auth:
+            return "local"
+        parsed = urlparse(self.mcp_skill_url)
+        federated = (
+            parsed.scheme == "https"
+            and parsed.hostname == self.gateway_host
+            and re.fullmatch(r"/default/toolservers/[^/]+/mcp", parsed.path) is not None
+        )
+        if federated and self.mcp_skill_auth == "aigateway_entra":
+            return "aigateway_entra"
+        if federated and self.mcp_skill_auth in ("", "managed_identity"):
+            if self.mcp_skill_audience.rstrip("/") in ("", AI_GATEWAY_AUDIENCE):
+                return "aigateway_entra"
+        if federated and self.mcp_skill_auth == "aigateway_key" and self.api_key:
+            return "aigateway_key"
+        if self.mcp_skill_hosted and self.mcp_skill_auth == "managed_identity":
+            return "managed_identity"
+        return "invalid"
+
+    @property
+    def mcp_skill_config_error(self) -> str:
+        mode = self.mcp_skill_auth_mode
+        if mode in ("local", "aigateway_key"):
+            return ""
+        audience = self.mcp_skill_audience or (AI_GATEWAY_AUDIENCE if mode == "aigateway_entra" else "")
+        try:
+            parsed = urlparse(audience)
+            valid = (
+                parsed.scheme in ("api", "https")
+                and bool(parsed.hostname)
+                and parsed.username is None
+                and parsed.password is None
+                and not parsed.query
+                and not parsed.fragment
+                and parsed.port is None
+                and not audience.rstrip("/").endswith("/.default")
+                and not any(c.isspace() for c in audience)
+            )
+            if self.mcp_skill_client_id:
+                _require_uuid(self.mcp_skill_client_id, "MCP_SKILL_CLIENT_ID")
+        except ValueError:
+            valid = False
+        if mode == "invalid" or not valid:
+            return "Hosted skill not configured or authenticated. Check MCP_SKILL_AUTH, MCP_SKILL_AUDIENCE and the authorized caller identity."
+        return ""
 
     @property
     def gateway_configured(self) -> bool:
@@ -152,7 +220,7 @@ def load_config(
         public_host = _require_host(raw_public_host, "APP_PUBLIC_HOST", APP_HOST_SUFFIX)
     elif explicit_env_passed and not any(
         source.get(k, "").strip()
-        for k in ("AI_GATEWAY_BASE_URL", "AZURE_AI_GATEWAY_ENDPOINT", "AI_GATEWAY_API_KEY", "AZURE_AI_GATEWAY_API_KEY")
+        for k in ("AI_GATEWAY_BASE_URL", "AZURE_AI_GATEWAY_ENDPOINT", "AZURE_AI_GATEWAY_HOST", "AI_GATEWAY_API_KEY", "AZURE_AI_GATEWAY_API_KEY")
     ):
         public_host = _require_host("", "APP_PUBLIC_HOST", APP_HOST_SUFFIX)
     else:
@@ -178,13 +246,7 @@ def load_config(
     )
 
     raw_client_id = source.get("AZURE_CLIENT_ID", "").strip()
-    if raw_client_id or not api_key:
-        if raw_client_id or explicit_env_passed:
-            client_id = _require_uuid(raw_client_id, "AZURE_CLIENT_ID")
-        else:
-            client_id = None
-    else:
-        client_id = None
+    client_id = _require_uuid(raw_client_id, "AZURE_CLIENT_ID") if raw_client_id else None
 
     explicit_base_url = (
         source.get("AI_GATEWAY_BASE_URL", "").strip()
@@ -232,6 +294,10 @@ def load_config(
         explicit_base_url=explicit_base_url,
         builder_app_name=builder_app_name,
         mcp_skill_url=mcp_skill_url,
+        gateway_token_scope=source.get("AI_GATEWAY_TOKEN_SCOPE", "").strip() or AI_GATEWAY_TOKEN_SCOPE,
+        mcp_skill_auth=source.get("MCP_SKILL_AUTH", "").strip().lower(),
+        mcp_skill_audience=source.get("MCP_SKILL_AUDIENCE", "").strip(),
+        mcp_skill_client_id=source.get("MCP_SKILL_CLIENT_ID", "").strip(),
     )
 
 

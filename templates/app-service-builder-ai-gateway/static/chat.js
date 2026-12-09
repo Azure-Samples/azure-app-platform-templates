@@ -536,6 +536,9 @@ function mapErrorCode(status, code) {
   if (status === 413 || code === "payload_too_large" || code === "messages_too_long" || code === "document_too_long") {
     return "The conversation or attached document is too large. Try a shorter document or clear the chat.";
   }
+  if (code === "mcp_skill_unavailable") {
+    return "Hosted skill not configured or authenticated, or local skill unavailable. Check the skill connection and identity setup.";
+  }
   if (code === "upstream_unavailable") {
     return "The model connection is unavailable. Check your gateway settings and try again.";
   }

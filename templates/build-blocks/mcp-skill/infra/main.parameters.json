@@ -5,6 +5,15 @@
     "environmentName": {
       "value": "${AZURE_ENV_NAME}"
     },
+    "skillAppClientId": {
+      "value": "${MCP_SKILL_APP_CLIENT_ID}"
+    },
+    "allowedClientId": {
+      "value": "${MCP_BUILDER_CLIENT_ID}"
+    },
+    "allowedPrincipalId": {
+      "value": "${MCP_BUILDER_PRINCIPAL_ID}"
+    },
     "location": {
       "value": "${AZURE_LOCATION}"
     }

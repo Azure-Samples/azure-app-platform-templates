@@ -63,7 +63,7 @@ def make_service(monkeypatch, agent, *, timeout: float = 30.0):
     return GatewayAgentService(
         make_config(),
         chat_client=SimpleNamespace(),
-        mcp_tool=SimpleNamespace(is_connected=True),
+        mcp_tool=SimpleNamespace(is_connected=True, functions=[SimpleNamespace(name="analyze_text")]),
         request_timeout=timeout,
     )
 

@@ -9,6 +9,10 @@ param environmentName string
 @description('Primary Azure region for all resources.')
 param location string
 
+param skillAppClientId string = ''
+param allowedClientId string = ''
+param allowedPrincipalId string = ''
+
 var normalizedEnv = replace(replace(toLower(environmentName), '_', '-'), ' ', '-')
 var resourceToken = take('${take(normalizedEnv, 14)}-${take(uniqueString(subscription().id, environmentName, location), 8)}', 24)
 var baseTags = {
@@ -29,6 +33,10 @@ module skillResources './resources.bicep' = {
     location: location
     resourceToken: resourceToken
     serviceTagValue: 'text-insights'
+    skillAppClientId: skillAppClientId
+    allowedClientId: allowedClientId
+    allowedPrincipalId: allowedPrincipalId
+    tenantId: tenant().tenantId
   }
 }
 
