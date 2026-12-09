@@ -30,9 +30,11 @@ cd ..
 
 ### Step 2: start the full local stack
 
-The script starts in-memory Azurite, all four Hosted Skills/MCP servers, the
-deal-finder agent, then the web app. It waits for each layer before starting
-the next one and prints every endpoint and log path.
+The script starts the Next.js web app (including `npm install` when needed)
+concurrently alongside in-memory Azurite, all four Hosted Skills/MCP servers,
+and the deal-finder agent. It emits `[phase]` lines with elapsed seconds as
+each service installs dependencies and opens its port, then prints every
+endpoint and log path.
 
 Azure App Platform-created workspaces have a `.azure-app-platform/ports.env` file. The
 launchers load it as data and honor these names:

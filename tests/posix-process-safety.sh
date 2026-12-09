@@ -504,4 +504,137 @@ for port in map(int, sys.argv[1:]):
 ' "$AZURITE_BLOB_PORT" "$AZURITE_QUEUE_PORT" "$AZURITE_TABLE_PORT"
   done
   echo "$name: startup failures stop safely and transient provider errors retry once"
+
+  app="$test_root/${name//\//-}-parallel-web"
+  mkdir -p "$app/scripts" "$app/bin" "$app/src/web" "$app/src/agent"
+  cp "$root/templates/$name/scripts/dev-start.sh" "$app/scripts/dev-start.sh"
+  cp "$root/templates/$name/scripts/dev-stop.sh" "$app/scripts/dev-stop.sh"
+  printf 'load_app_ports() { :; }\n' >"$app/scripts/load-ports.sh"
+  printf 'AZURE_AI_GATEWAY_ENDPOINT=https://gateway.example.test\nAZURE_AI_GATEWAY_API_KEY=fixture\n' \
+    >"$app/src/agent/.env"
+  for skill in inventory-search trade-in-value rate-sheet deal-doc; do
+    mkdir -p "$app/src/skills/$skill"
+    printf '{"Values":{"AZURE_FUNCTIONS_AGENTS_PROVIDER":"foundry"}}\n' \
+      >"$app/src/skills/$skill/local.settings.json"
+  done
+  cat >"$app/bin/azurite" <<'EOF'
+#!/usr/bin/env bash
+exec node -e '
+const net = require("node:net");
+for (const flag of ["--blobPort", "--queuePort", "--tablePort"]) {
+  const port = Number(process.argv[process.argv.indexOf(flag) + 1]);
+  net.createServer().listen(port, "127.0.0.1");
+}
+' -- "$@"
+EOF
+  cat >"$app/bin/npm" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "install" ]]; then
+  printf '%s\n' "${npm_config_registry:-}" >"$NPM_REGISTRY_MARKER"
+  if [[ "${NPM_INSTALL_FAIL:-0}" == "1" ]]; then
+    while [[ ! -f "$FIRST_SKILL_STARTED" ]]; do sleep 0.05; done
+    echo "simulated npm install failure" >&2
+    exit 21
+  fi
+  mkdir -p node_modules/.bin node_modules/next/dist/bin
+  printf '#!/usr/bin/env bash\nexit 0\n' >node_modules/.bin/next
+  : >node_modules/next/dist/bin/next
+  chmod +x node_modules/.bin/next
+  exit 0
+fi
+if [[ "$1" == "run" && "$2" == "dev" ]]; then
+  port="${@: -1}"
+  exec node -e '
+const fs = require("node:fs"), http = require("node:http");
+const port = Number(process.argv[1]);
+http.createServer((_req, res) => {
+  if (process.env.WEB_HTTP_SERVED) fs.writeFileSync(process.env.WEB_HTTP_SERVED, "ok");
+  res.writeHead(200);
+  res.end("dealer-web-ready");
+}).listen(port, "127.0.0.1");
+' "$port"
+fi
+exit 2
+EOF
+  cat >"$app/bin/uv" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${PWD##*/}" == "inventory-search" ]]; then
+  : >"$FIRST_SKILL_STARTED"
+  while [[ ! -f "$WEB_HTTP_SERVED" ]]; do sleep 0.05; done
+  if [[ "${FAIL_SKILL_AFTER_WEB:-0}" == "1" ]]; then
+    echo "skill failed after web started" >&2
+    exit 19
+  fi
+fi
+if [[ "${PWD##*/}" == "agent" ]]; then
+  exec node -e 'require("node:net").createServer().listen(Number(process.env.AGENT_PORT), "127.0.0.1")'
+fi
+port="${@: -1}"
+exec node -e 'require("node:net").createServer().listen(Number(process.argv[1]), "127.0.0.1")' "$port"
+EOF
+  chmod +x "$app/bin/azurite" "$app/bin/npm" "$app/bin/uv" "$app/scripts/dev-stop.sh"
+  read -r WEB_PORT AGENT_PORT INVENTORY_SEARCH_PORT TRADE_IN_VALUE_PORT RATE_SHEET_PORT \
+    DEAL_DOC_PORT AZURITE_BLOB_PORT AZURITE_QUEUE_PORT AZURITE_TABLE_PORT < <(python3 -c '
+import socket
+sockets = [socket.socket() for _ in range(9)]
+for sock in sockets:
+    sock.bind(("127.0.0.1", 0))
+print(*(sock.getsockname()[1] for sock in sockets))
+for sock in sockets:
+    sock.close()
+')
+  (
+    unset npm_config_registry NPM_CONFIG_REGISTRY
+    export PATH="$app/bin:$PATH" WEB_PORT AGENT_PORT INVENTORY_SEARCH_PORT TRADE_IN_VALUE_PORT \
+      RATE_SHEET_PORT DEAL_DOC_PORT AZURITE_BLOB_PORT AZURITE_QUEUE_PORT AZURITE_TABLE_PORT
+    export MICROSOFT_CORPORATE_NPM_REGISTRY="https://npm.example.test/"
+    export NPM_REGISTRY_MARKER="$app/npm-registry" WEB_HTTP_SERVED="$app/web-http-served" \
+      FIRST_SKILL_STARTED="$app/skill-started"
+
+    bash "$app/scripts/dev-start.sh" >"$app/parallel-start.out" 2>&1
+    [[ "$(cat "$NPM_REGISTRY_MARKER")" == "https://npm.example.test/" ]]
+    [[ -f "$WEB_HTTP_SERVED" ]]
+    grep -Fq "[phase] web: installing npm dependencies..." "$app/parallel-start.out"
+    grep -Eq "\[phase\] web: npm dependencies ready \([0-9]+\.[0-9]s\); starting Next\.js on port $WEB_PORT\.\.\." "$app/parallel-start.out"
+    grep -Eq "\[phase\] web: listening on http://127\.0\.0\.1:$WEB_PORT \([0-9]+\.[0-9]s\)" "$app/parallel-start.out"
+    grep -Fq "[phase] skill/inventory-search: starting Functions host on port $INVENTORY_SEARCH_PORT..." "$app/parallel-start.out"
+    grep -Fq "[phase] agent: syncing Python environment..." "$app/parallel-start.out"
+    grep -Eq "\[phase\] agent: listening on http://127\.0\.0\.1:$AGENT_PORT \([0-9]+\.[0-9]s\)" "$app/parallel-start.out"
+    for svc in web agent inventory-search trade-in-value rate-sheet deal-doc azurite; do
+      awk -F '\t' -v s="$svc" '$1 == s && $3 != "" && $4 != "" { found=1 } END { exit !found }' \
+        "$app/.dev-run/processes.posix.tsv"
+    done
+    bash "$app/scripts/dev-stop.sh" >"$app/parallel-stop.out" 2>&1
+    [[ ! -f "$app/.dev-run/processes.posix.tsv" ]]
+
+    # Failure direction A: skill fails after concurrent web server is already HTTP-ready -> both stopped.
+    rm -f "$WEB_HTTP_SERVED" "$FIRST_SKILL_STARTED"
+    if FAIL_SKILL_AFTER_WEB=1 bash "$app/scripts/dev-start.sh" >"$app/fail-skill.out" 2>&1; then
+      echo "$name succeeded despite skill failure during concurrent web run" >&2
+      exit 1
+    fi
+    [[ ! -f "$app/.dev-run/processes.posix.tsv" ]]
+
+    # Failure direction B: clean npm install fails while Azurite/skill are running -> all stopped.
+    rm -f "$WEB_HTTP_SERVED" "$FIRST_SKILL_STARTED"
+    if NPM_INSTALL_FAIL=1 bash "$app/scripts/dev-start.sh" --clean >"$app/fail-npm.out" 2>&1; then
+      echo "$name succeeded despite concurrent npm install failure" >&2
+      exit 1
+    fi
+    grep -Fq "simulated npm install failure" "$app/fail-npm.out"
+    [[ ! -f "$app/.dev-run/processes.posix.tsv" ]]
+
+    python3 -c '
+import socket, sys
+for port in map(int, sys.argv[1:]):
+    with socket.socket() as sock:
+        sock.settimeout(1)
+        if sock.connect_ex(("127.0.0.1", port)) == 0:
+            raise SystemExit(f"fixture listener {port} is still running")
+' "$WEB_PORT" "$AGENT_PORT" "$INVENTORY_SEARCH_PORT" "$TRADE_IN_VALUE_PORT" \
+      "$RATE_SHEET_PORT" "$DEAL_DOC_PORT" "$AZURITE_BLOB_PORT" "$AZURITE_QUEUE_PORT" "$AZURITE_TABLE_PORT"
+  )
+  echo "$name: concurrent web install/startup, phase telemetry, and bidirectional failure cleanup passed"
 done

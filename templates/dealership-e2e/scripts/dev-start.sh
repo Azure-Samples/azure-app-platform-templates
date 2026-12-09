@@ -7,7 +7,7 @@ for candidate_bin in \
   "$HOME/.local/bin" \
   $(ls -d "$HOME/.nvm/versions/node/"*/bin 2>/dev/null | sort -V | tail -n 1); do
   if [[ -n "$candidate_bin" && -d "$candidate_bin" && ":$PATH:" != *":$candidate_bin:"* ]]; then
-    export PATH="$candidate_bin:$PATH"
+    export PATH="$PATH:$candidate_bin"
   fi
 done
 
@@ -27,8 +27,9 @@ usage() {
   cat <<'EOF'
 Usage: ./scripts/dev-start.sh [options]
 
-Starts the local live stack in order:
-  Azurite -> 4 Hosted Skills -> deal-finder agent -> web app
+Starts the local live stack with concurrent web startup:
+  - Web lane: npm install (when needed) -> Next.js dev server + HTTP readiness
+  - Backend lane: Azurite -> 4 Hosted Skills -> deal-finder agent
 
 Options:
   --skip-skills   Do not start Azurite or the 4 Hosted Skills
@@ -109,10 +110,12 @@ elif [[ ! -f "$STATE_FILE" ]]; then
   : >"$STATE_FILE"
 fi
 
-command -v uv >/dev/null || {
-  echo "uv was not found on PATH. Install uv, then rerun this script." >&2
-  exit 1
-}
+if ((SKIP_SKILLS == 0 || SKIP_AGENT == 0)); then
+  command -v uv >/dev/null || {
+    echo "uv was not found on PATH. Install uv, then rerun this script." >&2
+    exit 1
+  }
+fi
 
 unset UV_FROZEN UV_LOCKED UV_NO_SYNC UV_OFFLINE
 index_url="${PIP_INDEX_URL:-${UV_INDEX_URL:-${UV_DEFAULT_INDEX:-}}}"
@@ -124,8 +127,47 @@ if [[ -n "$index_url" ]]; then
   export PIP_INDEX_URL="$index_url" UV_INDEX_URL="$index_url" UV_DEFAULT_INDEX="$index_url"
 fi
 
+npm_registry="${npm_config_registry:-${NPM_CONFIG_REGISTRY:-${MICROSOFT_CORPORATE_NPM_REGISTRY:-}}}"
+if [[ -n "$npm_registry" ]]; then
+  export npm_config_registry="$npm_registry"
+fi
+
+now_ms() {
+  if [[ -n "${EPOCHREALTIME:-}" ]]; then
+    local sec="${EPOCHREALTIME%.*}" frac="${EPOCHREALTIME#*.}"
+    frac="${frac:0:3}"
+    while ((${#frac} < 3)); do frac="${frac}0"; done
+    printf '%s\n' "$((10#$sec * 1000 + 10#$frac))"
+  elif command -v perl >/dev/null 2>&1; then
+    perl -MTime::HiRes=time -e 'printf "%.0f\n", time() * 1000'
+  elif command -v node >/dev/null 2>&1; then
+    node -e 'process.stdout.write(String(Date.now()) + "\n")'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import time; print(int(time.time() * 1000))'
+  else
+    printf '%s\n' "$((SECONDS * 1000))"
+  fi
+}
+
+format_elapsed_ms() {
+  local delta_ms=$(($2 - $1))
+  ((delta_ms < 0)) && delta_ms=0
+  printf '%d.%ds' "$((delta_ms / 1000))" "$(((delta_ms % 1000) / 100))"
+}
+
+log_phase() {
+  printf '[phase] %s\n' "$1"
+}
+
 port_listening() {
   (echo >/dev/tcp/127.0.0.1/"$1") >/dev/null 2>&1
+}
+
+pid_alive() {
+  local pid="$1" state
+  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null || return 1
+  state="$(ps -p "$pid" -o state= 2>/dev/null | tr -d '[:space:]')" || return 1
+  [[ -n "$state" && "$state" != Z* ]]
 }
 
 process_started_at() {
@@ -141,7 +183,7 @@ tracked_pid() {
 tracked_process_alive() {
   local name="$1" port="$2" pid started current
   pid="$(tracked_pid "$name" "$port")"
-  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null || return 1
+  pid_alive "$pid" || return 1
   started="$(awk -F '\t' -v target_name="$name" -v target_port="$port" \
     '$1 == target_name && $2 == target_port { value = $4 } END { print value }' "$STATE_FILE")"
   [[ -n "$started" ]] || return 1
@@ -161,18 +203,31 @@ tail_logs() {
 }
 
 wait_port() {
-  local name="$1" port="$2" timeout="${3:-120}"
-  local deadline=$((SECONDS + timeout)) pid
+  local name="$1" port="$2" timeout="${3:-120}" phase_label="${4:-$1}"
+  local deadline=$((SECONDS + timeout)) next_heartbeat=$((SECONDS + 15)) start_ms pid
+  start_ms="$(now_ms)"
   pid="$(awk -F '\t' -v target="$name" '$1 == target { value = $3 } END { print value }' "$STATE_FILE")"
-  while ((SECONDS < deadline)); do
+  while true; do
     if port_listening "$port"; then
       echo "[$name] READY on port $port"
       return 0
     fi
-    if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
+    if [[ -n "$pid" ]] && ! pid_alive "$pid"; then
       echo "[$name] process exited before opening port $port" >&2
       tail_logs "$name"
       return 1
+    fi
+    if [[ "$name" != "web" ]]; then
+      advance_web_startup
+      if port_listening "$port"; then
+        echo "[$name] READY on port $port"
+        return 0
+      fi
+    fi
+    ((SECONDS < deadline)) || break
+    if ((SECONDS >= next_heartbeat)); then
+      log_phase "$phase_label: waiting on port $port ($(format_elapsed_ms "$start_ms" "$(now_ms)"))..."
+      next_heartbeat=$((SECONDS + 15))
     fi
     sleep 0.15
   done
@@ -246,8 +301,31 @@ track_alias() {
   fi
 }
 
+web_dir="$REPO_ROOT/src/web"
+web_state="skipped"
+web_install_pid=""
+web_install_exit_file="$RUN_DIR/web-install.exit"
+web_start_ms=0
+web_install_start_ms=0
+web_port_deadline=0
+web_next_heartbeat=0
+
+stop_web_install() {
+  if [[ -n "$web_install_pid" ]]; then
+    local child
+    while read -r child; do
+      [[ "$child" =~ ^[0-9]+$ ]] && kill "$child" 2>/dev/null || true
+    done < <(pgrep -P "$web_install_pid" 2>/dev/null || true)
+    kill "$web_install_pid" 2>/dev/null || true
+    wait "$web_install_pid" 2>/dev/null || true
+    web_install_pid=""
+  fi
+  rm -f "$web_install_exit_file" "$web_install_exit_file.tmp"
+}
+
 fail_and_stop() {
   echo "$1" >&2
+  stop_web_install
   "$SCRIPT_DIR/dev-stop.sh"
   exit 1
 }
@@ -255,11 +333,141 @@ fail_and_stop() {
 interrupt_and_stop() {
   echo
   echo "Startup interrupted; stopping the partial local stack..." >&2
+  stop_web_install
   "$SCRIPT_DIR/dev-stop.sh"
   exit 130
 }
 
 trap interrupt_and_stop INT TERM
+
+launch_web_dev() {
+  start_tracked web "$WEB_PORT" "$web_dir" env \
+    AGENT_URL="http://127.0.0.1:$AGENT_PORT" npm run dev -- --port "$WEB_PORT" ||
+    fail_and_stop "The web app could not start on port $WEB_PORT."
+  web_state="waiting_port"
+  web_port_deadline=$((SECONDS + 120))
+  web_next_heartbeat=$((SECONDS + 15))
+}
+
+start_web_lane() {
+  ((SKIP_WEB == 0)) || return 0
+  command -v curl >/dev/null || fail_and_stop "curl is required to check the web app's HTTP readiness."
+  command -v npm >/dev/null || {
+    fail_and_stop "npm was not found on PATH. Install Node.js/npm, then rerun this script."
+  }
+
+  web_start_ms="$(now_ms)"
+  if port_listening "$WEB_PORT"; then
+    if tracked_process_alive web "$WEB_PORT"; then
+      echo "[web] already running for this workspace on port $WEB_PORT"
+      web_state="waiting_http"
+      return 0
+    fi
+    fail_and_stop "[web] cannot start: port $WEB_PORT is owned by an untracked process. Reallocate this app's ports and retry."
+  fi
+
+  if [[ "$FORCE_CLEAN" == "1" ]]; then
+    log_phase "web: cleaning node_modules and .next..."
+    rm -rf "$web_dir/node_modules" "$web_dir/.next"
+  fi
+
+  if [[ "$FORCE_CLEAN" == "1" || ! -e "$web_dir/node_modules/.bin/next" || ! -d "$web_dir/node_modules/next" ]]; then
+    web_install_start_ms="$(now_ms)"
+    web_next_heartbeat=$((SECONDS + 15))
+    rm -f "$web_install_exit_file" "$web_install_exit_file.tmp"
+    log_phase "web: installing npm dependencies..."
+    (
+      rc=0
+      (
+        cd "$web_dir"
+        npm install --prefer-offline --no-audit --no-fund
+      ) >"$LOG_DIR/web-install.out.log" 2>"$LOG_DIR/web-install.err.log" || rc=$?
+      printf '%s\n' "$rc" >"$web_install_exit_file.tmp"
+      mv "$web_install_exit_file.tmp" "$web_install_exit_file"
+      exit "$rc"
+    ) &
+    web_install_pid=$!
+    web_state="installing"
+  else
+    log_phase "web: npm dependencies ready (0.0s); starting Next.js on port $WEB_PORT..."
+    launch_web_dev
+  fi
+}
+
+advance_web_startup() {
+  ((SKIP_WEB == 0)) || return 0
+  case "$web_state" in
+    skipped|ready)
+      return 0
+      ;;
+    installing)
+      if [[ -f "$web_install_exit_file" ]]; then
+        local install_rc=1 install_elapsed path
+        read -r install_rc <"$web_install_exit_file" || install_rc=1
+        wait "$web_install_pid" 2>/dev/null || true
+        web_install_pid=""
+        rm -f "$web_install_exit_file" "$web_install_exit_file.tmp"
+        if [[ "$install_rc" != "0" ]]; then
+          for path in "$LOG_DIR/web-install.out.log" "$LOG_DIR/web-install.err.log"; do
+            if [[ -f "$path" ]]; then
+              echo "--- tail: $path ---" >&2
+              tail -n 40 "$path" >&2
+            fi
+          done
+          fail_and_stop "The web app's npm dependencies failed to install (exit $install_rc). The local stack was stopped."
+        fi
+        install_elapsed="$(format_elapsed_ms "$web_install_start_ms" "$(now_ms)")"
+        log_phase "web: npm dependencies ready ($install_elapsed); starting Next.js on port $WEB_PORT..."
+        launch_web_dev
+      elif [[ -n "$web_install_pid" ]] && ! pid_alive "$web_install_pid" && [[ ! -f "$web_install_exit_file" ]]; then
+        wait "$web_install_pid" 2>/dev/null || true
+        web_install_pid=""
+        fail_and_stop "The web app's npm dependency installer exited unexpectedly. The local stack was stopped."
+      elif ((SECONDS >= web_next_heartbeat)); then
+        log_phase "web: installing npm dependencies ($(format_elapsed_ms "$web_install_start_ms" "$(now_ms)"))..."
+        web_next_heartbeat=$((SECONDS + 15))
+      fi
+      ;;
+  esac
+
+  if [[ "$web_state" == "waiting_port" ]]; then
+    if port_listening "$WEB_PORT"; then
+      echo "[web] READY on port $WEB_PORT"
+      web_state="waiting_http"
+    else
+      local web_pid
+      web_pid="$(tracked_pid web "$WEB_PORT")"
+      if [[ -n "$web_pid" ]] && ! pid_alive "$web_pid"; then
+        echo "[web] process exited before opening port $WEB_PORT" >&2
+        tail_logs web
+        fail_and_stop "The web app failed to start."
+      fi
+      if ((SECONDS >= web_port_deadline)); then
+        echo "[web] FAILED to listen on port $WEB_PORT within 120s" >&2
+        tail_logs web
+        fail_and_stop "The web app failed to start."
+      fi
+      if ((SECONDS >= web_next_heartbeat)); then
+        log_phase "web: waiting for Next.js on port $WEB_PORT ($(format_elapsed_ms "$web_start_ms" "$(now_ms)"))..."
+        web_next_heartbeat=$((SECONDS + 15))
+      fi
+    fi
+  fi
+
+  if [[ "$web_state" == "waiting_http" ]]; then
+    wait_web_http || fail_and_stop "The web app failed HTTP readiness."
+    log_phase "web: listening on http://127.0.0.1:$WEB_PORT ($(format_elapsed_ms "$web_start_ms" "$(now_ms)"))"
+    web_state="ready"
+  fi
+}
+
+complete_web_startup() {
+  ((SKIP_WEB == 0)) || return 0
+  while [[ "$web_state" != "ready" ]]; do
+    advance_web_startup
+    [[ "$web_state" == "ready" ]] || sleep 0.15
+  done
+}
 
 declare -a skill_names=(
   inventory-search
@@ -288,7 +496,16 @@ if ((SKIP_SKILLS == 0)); then
     echo "Node.js is required to configure the Hosted Skills and run Azurite." >&2
     exit 1
   }
+fi
 
+if ((SKIP_AGENT == 0)); then
+  [[ -f "$REPO_ROOT/src/agent/.env" ]] ||
+    fail_and_stop "src/agent/.env is missing. New git worktrees do not inherit gitignored Azure state or environment files. Copy .azure and the .env/local.settings.json files from an already-provisioned sibling worktree, or run 'azd provision' in infra-ai-gateway for this worktree."
+fi
+
+start_web_lane
+
+if ((SKIP_SKILLS == 0)); then
   for azurite_target in \
     "azurite:$AZURITE_BLOB_PORT" \
     "azurite-queue:$AZURITE_QUEUE_PORT" \
@@ -300,16 +517,19 @@ if ((SKIP_SKILLS == 0)); then
     fi
   done
 
+  azurite_start_ms="$(now_ms)"
+  log_phase "azurite: starting storage emulator on ports $AZURITE_BLOB_PORT, $AZURITE_QUEUE_PORT, $AZURITE_TABLE_PORT..."
   start_tracked azurite "$AZURITE_BLOB_PORT" "$REPO_ROOT" \
     azurite --silent --inMemoryPersistence --skipApiVersionCheck --disableTelemetry \
       --blobPort "$AZURITE_BLOB_PORT" --queuePort "$AZURITE_QUEUE_PORT" --tablePort "$AZURITE_TABLE_PORT" ||
     fail_and_stop "Azurite could not start on the selected ports."
   track_alias azurite-queue "$AZURITE_QUEUE_PORT" azurite
   track_alias azurite-table "$AZURITE_TABLE_PORT" azurite
-  wait_port azurite "$AZURITE_BLOB_PORT" 30 &&
-    wait_port azurite-queue "$AZURITE_QUEUE_PORT" 30 &&
-    wait_port azurite-table "$AZURITE_TABLE_PORT" 30 ||
-    fail_and_stop "Azurite failed to start. The Hosted Skills, agent, and web app were not started."
+  wait_port azurite "$AZURITE_BLOB_PORT" 30 azurite &&
+    wait_port azurite-queue "$AZURITE_QUEUE_PORT" 30 azurite &&
+    wait_port azurite-table "$AZURITE_TABLE_PORT" 30 azurite ||
+    fail_and_stop "Azurite failed to start. Stopping partial stack."
+  log_phase "azurite: ready on ports $AZURITE_BLOB_PORT, $AZURITE_QUEUE_PORT, $AZURITE_TABLE_PORT ($(format_elapsed_ms "$azurite_start_ms" "$(now_ms)"))"
 
   agent_env="$REPO_ROOT/src/agent/.env"
   gateway_endpoint=""
@@ -387,10 +607,13 @@ NODE
     if [[ "$FORCE_CLEAN" == "1" && -d "$skill_dir/.venv" ]]; then
       rm -rf "$skill_dir/.venv"
     fi
+    skill_start_ms="$(now_ms)"
+    log_phase "skill/$name: starting Functions host on port $port..."
     for attempt in 1 2; do
       start_tracked "$name" "$port" "$skill_dir" uv run func start --port "$port" ||
         fail_and_stop "[$name] could not start on port $port."
-      if wait_port "$name" "$port"; then
+      if wait_port "$name" "$port" 120 "skill/$name"; then
+        log_phase "skill/$name: listening on http://127.0.0.1:$port ($(format_elapsed_ms "$skill_start_ms" "$(now_ms)"))"
         break
       fi
       if ((attempt == 1)) && ! tracked_process_alive "$name" "$port" &&
@@ -398,18 +621,21 @@ NODE
         echo "[$name] Azure Functions Core Tools reported a startup provider error. Retrying once." >&2
         continue
       fi
-      fail_and_stop "[$name] failed to start. The agent and web app were not started."
+      fail_and_stop "[$name] failed to start. Stopping partial stack."
     done
   done
 fi
 
 if ((SKIP_AGENT == 0)); then
   agent_dir="$REPO_ROOT/src/agent"
-  [[ -f "$agent_dir/.env" ]] ||
-    fail_and_stop "src/agent/.env is missing. New git worktrees do not inherit gitignored Azure state or environment files. Copy .azure and the .env/local.settings.json files from an already-provisioned sibling worktree, or run 'azd provision' in infra-ai-gateway for this worktree."
   if [[ "$FORCE_CLEAN" == "1" && -d "$agent_dir/.venv" ]]; then
     rm -rf "$agent_dir/.venv"
   fi
+  agent_start_ms="$(now_ms)"
+  if [[ ! -d "$agent_dir/.venv" ]]; then
+    log_phase "agent: syncing Python environment..."
+  fi
+  log_phase "agent: starting deal-finder on port $AGENT_PORT..."
   start_tracked agent "$AGENT_PORT" "$agent_dir" env \
     -u OTEL_EXPORTER_OTLP_ENDPOINT \
     -u OTEL_EXPORTER_OTLP_PROTOCOL \
@@ -417,33 +643,12 @@ if ((SKIP_AGENT == 0)); then
     -u OTEL_EXPORTER_OTLP_METRICS_PROTOCOL \
     uv run main.py ||
     fail_and_stop "The deal-finder agent could not start on port $AGENT_PORT."
-  wait_port agent "$AGENT_PORT" ||
-    fail_and_stop "The deal-finder agent failed to start. The web app was not started."
+  wait_port agent "$AGENT_PORT" 180 agent ||
+    fail_and_stop "The deal-finder agent failed to start. Stopping partial stack."
+  log_phase "agent: listening on http://127.0.0.1:$AGENT_PORT ($(format_elapsed_ms "$agent_start_ms" "$(now_ms)"))"
 fi
 
-if ((SKIP_WEB == 0)); then
-  command -v curl >/dev/null || fail_and_stop "curl is required to check the web app's HTTP readiness."
-  command -v npm >/dev/null || {
-    fail_and_stop "npm was not found on PATH. Install Node.js/npm, then rerun this script."
-  }
-  web_dir="$REPO_ROOT/src/web"
-  if [[ "$FORCE_CLEAN" == "1" ]]; then
-    echo "[web] --clean requested; removing node_modules and .next..."
-    rm -rf "$web_dir/node_modules" "$web_dir/.next"
-  fi
-  if [[ ! -d "$web_dir/node_modules/next" || "$FORCE_CLEAN" == "1" ]]; then
-    echo "[web] installing/syncing npm dependencies..."
-    (
-      cd "$web_dir"
-      npm install --prefer-offline --no-audit --no-fund
-    ) || fail_and_stop "The web app's npm dependencies failed to install. The local stack was stopped."
-  fi
-  start_tracked web "$WEB_PORT" "$web_dir" env \
-    AGENT_URL="http://127.0.0.1:$AGENT_PORT" npm run dev -- --port "$WEB_PORT" ||
-    fail_and_stop "The web app could not start on port $WEB_PORT."
-  wait_port web "$WEB_PORT" || fail_and_stop "The web app failed to start."
-  wait_web_http || fail_and_stop "The web app failed HTTP readiness."
-fi
+complete_web_startup
 
 echo
 echo "=== dev-start summary ==="
